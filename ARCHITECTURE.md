@@ -1,0 +1,82 @@
+# TaskBoard — архитектура (предложение для ревью Lead)
+
+## 1. Топология
+
+```mermaid
+graph TD
+  W[Browser / PWA] --> A[Cloudflare Worker: Hono API + static assets]
+  M[Telegram Mini App] --> A
+  T[Telegram Bot API] -->|HTTPS webhook| A
+  A --> S[TaskService / AuthService]
+  S --> D[(Cloudflare D1)]
+  A -->|OIDC| O[Telegram Login]
+  A -->|Bot API HTTPS| T
+```
+
+Один Worker, одна БД на окружение, один React frontend. Web и bot используют общие сервисы, не дублируют бизнес-логику; бот не обращается к своему публичному API по HTTP. Static Assets обслуживают SPA, маршруты `/api/*`, `/auth/*`, `/telegram/*` должны попадать в Worker даже при SPA fallback. Не добавлять KV, R2, Durable Objects, очереди или отдельные сервера без доказанной необходимости.
+
+Стек: TypeScript strict, Hono, React/Vite, Tailwind CSS, dnd-kit, Vitest, Wrangler, npm + lockfile. Lead проверяет актуальные совместимые версии и фиксирует их в lockfile; не гнаться за latest без причины. Предпочтительная структура:
+
+```text
+src/
+  worker/       # entry, routes, auth, services, repositories, bot
+  web/          # views, components, api client, PWA
+  shared/       # enums, schemas, DTO без секретов
+migrations/     # versioned D1 SQL
+public/         # manifest, icons, service worker assets
+tests/         # unit, integration
+design/        # исходные референсы (не публиковать как assets)
+```
+
+## 2. D1: логическая схема
+
+| Таблица | Поля и ограничения |
+|---|---|
+| users | id TEXT PK (UUID), telegram_id TEXT UNIQUE NOT NULL, oidc_sub TEXT UNIQUE NOT NULL, phone TEXT NOT NULL, created_at TEXT, updated_at TEXT, next_task_no INTEGER NOT NULL DEFAULT 1 |
+| tasks | id TEXT PK (UUID), user_id TEXT NOT NULL FK users, task_no INTEGER NOT NULL, summary TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', status TEXT CHECK enum, priority TEXT CHECK enum, version INTEGER DEFAULT 1, created_at TEXT, updated_at TEXT; UNIQUE(user_id, task_no) |
+| sessions | token_hash TEXT PK, user_id TEXT FK, created_at TEXT, expires_at TEXT |
+| bot_state | user_id TEXT PK FK, action TEXT, task_id TEXT nullable, expires_at TEXT; только для явного пошагового редактирования |
+| bot_updates | update_id TEXT PK, processed_at TEXT; ограниченное хранение ключей дедупликации |
+
+Все даты UTC ISO 8601. ID Telegram сохранять как строку, не как 32-битное число. Номер задачи монотонный в пределах доски, не переиспользуется после удаления; формат TSK-001, TSK-1000. Выделение номера и INSERT — атомарная D1 batch/транзакционная операция, проверить конкурирующие запросы. Индексы tasks(user_id,status,priority,updated_at), sessions(expires_at), bot_updates(processed_at). Применять CHECK на допустимые enum и непустой summary; FK включены. Миграции только вперёд, без редактирования уже применённых SQL. Не хранить полный Telegram профиль. Bot tables — технические, не пользовательские сущности. Уточнить схему механизма idempotency до реализации; повтор update не должен создавать вторую задачу даже после ошибки отправки ответа.
+
+Сортировка: фиксированный rank приоритета, затем created_at DESC, task_no DESC. В запросах задачи всегда ограничены `user_id`; update/delete — WHERE id AND user_id AND version. Только подготовленные запросы, никаких SQL-строк из ввода. D1 — источник истины; при включении read replication проверить read-your-writes либо не включать её в MVP.
+
+## 3. Идентификация и безопасность
+
+### Web/PWA
+
+Telegram OIDC Authorization Code + PKCE S256. Запросить openid profile phone; state и nonce (если поддерживается провайдером) случайные, короткоживущие, одноразовые и привязанные к браузеру; параметры и ключи обмена не передавать в клиентский JS. Использовать discovery и JWKS, проверять подпись, issuer, audience, expiry, state, nonce при использовании. Проверить актуальные требования Telegram к token endpoint и nonce в spike. Требовать подтверждённый телефон (проверка claim по официальному контракту) и Telegram user `id` из подписанного токена; не предполагать, что `sub` равен Bot API ID. Хранить связь `oidc_sub` и `telegram_id`. При конфликте связи отказать и не объединять аккаунты автоматически. Телефон может меняться при повторном входе; телефон сам по себе не даёт доступ к задачам. Не сохранять access/refresh токены, если не нужны. Не хранить OIDC secret в репозитории.
+
+Новый пользователь завершает web OIDC до работы с ботом/Mini App. Если пользователь отказался передать телефон, показать повторный вход/объяснение, не создавать неполную учётную запись. Ссылки возврата — только относительные разрешённые пути. Проверить реальный первичный вход на desktop/mobile/Telegram webview, при необходимости открыть системный браузер; не пересылать session token в URL. Это обязательный spike до реализации основных интерфейсов.
+
+Сессия: CSPRNG не менее 256 бит, в БД только SHA-256 токена, cookie HttpOnly/Secure/SameSite=Lax/Path=/, предпочтительно `__Host-taskboard`. Срок 30 дней как стартовое решение, отдельные сессии устройств, logout отзывает текущую. CSRF: проверять Origin для unsafe методов (same origin), JSON content type, без wildcard CORS. OIDC callback — отдельный state flow. Не выдавать номер телефона и внутренние секреты в API задач. API/auth ответы `Cache-Control: no-store`. Не логировать телефон, токены, cookie, initData, содержание задач, тела webhook.
+
+### Mini App
+
+Передать raw `Telegram.WebApp.initData` на сервер, проверить HMAC по Bot API docs (или официальный эквивалент), constant-time compare, freshness (предложение 5 минут), user.id. Не доверять initDataUnsafe. Сопоставить только с уже привязанным telegram_id, создать обычную локальную сессию; если Telegram webview не поддерживает cookies, Lead обязан проверить и согласовать безопасный альтернативный transport (не localStorage долгоживущего токена). Не включать общий cross-origin режим. Защитить от replay при обмене initData на сессию, тест повторной отправки и перезагрузки.
+
+### Bot webhook
+
+Проверять `X-Telegram-Bot-Api-Secret-Token`, private chat, Telegram from.id, соответствие владельцу при callbacks. Входящие update_id дедуплицировать атомарно с изменением задач. Не считать Telegram username или chat_id удостоверением владельца; не принимать чужие task IDs. Ограничить размеры, частоту попыток auth и write на разумных лимитах; проверить доступные бесплатные механизмы Cloudflare. Удалять истёкшие служебные записи небольшими порциями, без бесконечного роста. Callback data <= 64 bytes; короткий формат, валидировать на сервере. При сбоях Telegram возвращать/повторять ответ без повторного создания задачи; доставка уведомлений best effort.
+
+## 4. Синхронизация и PWA
+
+Одна БД. После mutation обновить/перечитать список и счётчики, при visibility/focus и каждые 30 сек на активной вкладке запросить изменения (первоначально полный личный snapshot; при росте нагрузки — пересмотреть с владельцем). Не опрашивать скрытые вкладки, не перекрывать запросы; backoff при 429/5xx. Optimistic UI допустим при rollback. Version в задачах для обнаружения stale writes, ответ 409 и перечитывание. Настройки темы, представления и свёрнутости — локальные, не обещать их перенос между устройствами. SW кэширует только публичные статические assets/оболочку; network only для API, auth и webhook. Logout очищает клиентское состояние задач; не хранить task payload на диске. Без сети показывать оболочку и offline state, не принимать изменения.
+
+## 5. Окружения и деплой
+
+Local: Wrangler dev + локальная D1, тестовые фикстуры, `.dev.vars` в gitignore. Preview/staging (по необходимости): отдельная D1 и тестовый bot; production: отдельная D1 + bot. Никогда не использовать production secrets/DB для тестов. `wrangler.jsonc` с binding DB, assets и явным маршрутом SPA; секреты через `wrangler secret put` либо защищённые CI secrets. Переменные: APP_ORIGIN, TELEGRAM_BOT_USERNAME, OIDC_CLIENT_ID; секреты: TELEGRAM_BOT_TOKEN, TELEGRAM_WEBHOOK_SECRET, OIDC_CLIENT_SECRET, AUTH_FLOW_SECRET (если нужен для шифрования временного state). Имена уточнить в первом техническом задании.
+
+Runbook, который должен появиться после bootstrap: npm ci, typecheck, lint, test, build; локальные миграции через wrangler; создать D1 на целевом аккаунте, применить удалённые миграции, установить secrets, deploy, зарегистрировать allowed redirect URI в BotFather и HTTPS webhook с secret_token, настроить Mini App/menu. Проверить health, auth, создание/редактирование/удаление между клиентами. Перед изменением production — разрешение владельца, проверить состояние и резервное восстановление D1, определить rollback; не делать платный upgrade автоматически. Бесплатный тариф — целевой, при исчерпании лимитов показать ошибку/повторить позже, не обходить ограничения. Реальных account IDs, bot tokens, домена в пакете нет.
+
+## 6. Официальные источники для проверки перед реализацией
+
+- Telegram OIDC: https://core.telegram.org/bots/telegram-login
+- Mini Apps / initData: https://core.telegram.org/bots/webapps
+- Bot API: https://core.telegram.org/bots/api
+- Workers Static Assets: https://developers.cloudflare.com/workers/static-assets/
+- Workers limits: https://developers.cloudflare.com/workers/platform/limits/
+- D1: https://developers.cloudflare.com/d1/ и https://developers.cloudflare.com/d1/reference/faq/
+
+Проверены ключевые возможности Telegram и Cloudflare на дату пакета. Конкретные версии библиотек, настройки BotFather и поведение на реальных клиентах ещё не проверялись; этим занимается Lead/spike.
