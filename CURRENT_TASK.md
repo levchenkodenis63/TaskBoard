@@ -1,104 +1,33 @@
-# CURRENT_TASK — TSK-002
+# TSK-003 — проверка авторизации Telegram
 
-**Title:** Bootstrap scaffold: Worker + SPA, shared types, local D1, migrations, scripts, health, test harness
-**Priority:** BLOCKER
-**Status:** BACKLOG — утверждено владельцем, готово к передаче Developer
-**Role:** Developer (DeepSeek Flash + Economy Developer)
-**Dependencies:** TSK-001 (DONE)
-**Scope:** только scaffold по ARCHITECTURE §1–2; не реализация функций MVP
+**IN_PROGRESS · BLOCKER · AC-02**. TSK-002 принята владельцем. ChatGPT/Codex ведёт исследование, архитектуру и ревью. DeepSeek Flash выполняет изолированные проверки. Владелец согласует решения, коммиты и деплой.
 
-## Цель
+## Что уже проверил Lead
 
-Создать исполняемую пустую оболочку TaskBoard: один Cloudflare Worker (Hono) + один React/Vite SPA, общие типы, локальная D1 с начальной миграцией, scripts, health и минимальный test harness. AC-01 должен проходить локально.
+8 декабря 2026 года публичный GET к discovery Telegram без учётных данных вернул issuer `https://oauth.telegram.org`, адрес JWKS, flow `authorization_code`, PKCE S256 и scopes `openid profile phone`. В `claims_supported` есть `sub` и `phone_number`; `id`, `phone_number_verified` и `nonce` не перечислены. Поля `userinfo_endpoint` нет. Состав реального подписанного ID token ещё не проверен. В документации Telegram параметр nonce описан для JS Login. Возврат nonce в ручном flow нужно проверить отдельно. [Discovery](https://oauth.telegram.org/.well-known/openid-configuration) · [Telegram Login](https://core.telegram.org/bots/telegram-login)
 
-## Не-цели
+## Задание DeepSeek Flash
 
-Auth/OIDC, initData, sessions, CSRF, CRUD задач, bot, Mini App, PWA, облачные ресурсы, production secrets, UI-фичи, любые задачи кроме scaffold. Не создавать KV/R2/Durable Objects/очереди/отдельные серверы. Не ослаблять безопасность production cookies.
+Контекст: AC-02 в ACCEPTANCE.md, разделы об идентификации и Mini App в ARCHITECTURE.md, первичный вход в PRODUCT.md. Подготовить воспроизводимый изолированный стенд для одного тестового аккаунта. Разрешённые пути для Developer: `spikes/tsk-003/**` и `TASK_REPORT.md`. Использовать имеющиеся зависимости, временное состояние и синтетические примеры. Основной Worker, SPA, БД, конфигурация деплоя и реализация TSK-004 вне задания. Локальную часть можно выполнить до получения доступа к тестовому боту.
 
-## Разрешённые пути
-
-- `package.json`, `package-lock.json`
-- `tsconfig.json`, `tsconfig.*.json`
-- `vite.config.ts`
-- `wrangler.jsonc`
-- `eslint.config.*`
-- `index.html` (корневой или `src/web/index.html` по выбранной структуре Vite)
-- `src/shared/**`
-- `src/worker/**`
-- `src/web/**`
-- `migrations/0001_init.sql`
-- `tests/**`
-- `public/**` (только минимальные статические assets scaffold; без PWA manifest/icons — они в TSK-010)
-- `.dev.vars.example`, `.env.example`
-- `.gitignore` (только добавление `*.tsbuildinfo` при необходимости)
-
-## Требуемый контекст (точные разделы)
-
-`AGENTS.md`, этот файл, `ARCHITECTURE.md` §1–2, `API.md` §1–2 (типы и `/api/v1/health`), `ACCEPTANCE.md` AC-01.
-
-## Согласованные pinned-версии зависимостей
-
-| Пакет | Версия |
+| Проверка | Что записать в отчёт |
 |---|---|
-| react | 19.3.1 |
-| react-dom | 19.3.1 |
-| hono | 5.0.0 |
-| vite | 8.4.2 |
-| @vitejs/plugin-react | 6.3.1 |
-| @cloudflare/vite-plugin | 1.72.1 |
-| wrangler | 4.171.1 |
-| @cloudflare/workers-types | 5.20261207.1 |
-| tailwindcss | 4.3.5 |
-| @tailwindcss/vite | 4.3.5 |
-| @dnd-kit/core | 6.3.1 |
-| @dnd-kit/sortable | 10.0.0 |
-| @dnd-kit/utilities | 3.2.2 |
-| vitest | 5.1.2 |
-| typescript | 5.9.3 |
-| eslint | 10.16.0 |
-| typescript-eslint | 8.75.0 |
-| @types/react | 19.3.3 |
-| @types/react-dom | 19.3.0 |
-| @types/node | 24.19.4 |
+| Локально | Команды запуска стенда и проверок. Синтетические случаи: отказ при неверной подписи, issuer, audience, истечении срока, неверном или повторном state. Отдельно проверить отказ при неверной подписи initData, просроченном auth_date и повторном обмене. |
+| Реальный OIDC | Code + PKCE S256, одноразовый state с привязкой к браузеру. На сервере проверить подпись по JWKS, issuer, audience и срок действия. После проверки указать только наличие и тип id/sub/phone_number/phone_number_verified, результат проверки verified и совпадения отправленного и возвращённого nonce. Повторить при отказе передать телефон. |
+| Связь идентификаторов | На одном аккаунте сравнить подписанный id с Bot API from.id из личного чата и user.id из проверенного initData. Записать только результат сравнений. sub хранит смысл OIDC subject. До подтверждения связи исключить автоматическое объединение по sub или телефону. |
+| Первый вход из бота и Mini App | Для непривязанного пользователя проверить переход на OIDC и возврат. После привязки обменять свежий подписанный initData на тестовую сессию; проверить повторную отправку и перезагрузку. Сервер проверяет HMAC и давность по auth_date (для пробы 5 минут). [Правила Telegram](https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app) |
+| Клиенты и cookie | Отдельные строки для desktop web, mobile web и Telegram Mini App с ОС и версией клиента. Проверить установку Secure/HttpOnly/SameSite=Lax/Path=/ на HTTPS и получение cookie сервером на следующем запросе и после перезагрузки. Для перехода из бота через системный браузер отдельно проверить возврат в webview и доступ к связанной учётной записи. |
 
-В `package.json` использовать точные версии (не `latest`, не `^`/`~`). Фактическую совместимость Developer проверяет при установке и сборке; при конфликте — STOP и эскалация Lead/владельцу, матрицу молча не менять.
+## Решения для согласования с владельцем
 
-## Шаги реализации
+Сохраняем требование подтверждённого телефона. Если признак подтверждения отсутствует, результат — NEEDS_DECISION: Lead документирует гарантии провайдера и предлагает владельцу правило приёмки. До решения аккаунт в таком случае не создаём. Таким же образом эскалируем отсутствие надёжной связи с Bot ID, неподтверждённый nonce в выбранном flow или неработающие защищённые cookie. При отказе передать телефон доступ не выдаём. Токены через URL не передаём.
 
-1. `package.json` с pinned-версиями выше; `npm install` → `package-lock.json`.
-2. TypeScript strict; eslint + typescript-eslint; `vite.config.ts` с `@cloudflare/vite-plugin`; `wrangler.jsonc` c assets + binding D1 (имя DB согласовать с миграцией).
-3. `src/shared`: enums `Status`/`Priority`, DTO `Task`/`TaskSnapshot`/`Counts`, общая валидация (без секретов).
-4. `src/worker`: Hono entry, SPA fallback с исключениями `/api/*`, `/auth/*`, `/telegram/*`; `GET /api/v1/health` → `200 {"ok":true}` без данных инфраструктуры.
-5. `src/web`: минимальный React shell (`index.html`, пустая доска-заглушка), Tailwind подключён.
-6. `migrations/0001_init.sql`: таблицы `users`, `tasks`, `sessions`, `bot_state`, `bot_updates` по `ARCHITECTURE.md` §2; CHECK на enum и `CHECK(trim(summary) <> '')`; FK включены; без реальных данных/seed.
-7. `tests/`: 2–3 targeted smoke — enums/DTO валидация, health route, применение миграции к локальной D1.
-8. Scripts в `package.json`: `typecheck`, `lint`, `test`, `build`, `db:migrate:local`, `dev`.
+## Что требуется от владельца для живого прогона
 
-## Приёмка
+1. Подтвердить отдельного тестового бота, доступный тестовый HTTPS origin, точный callback и URL Mini App. Если стенда нет, согласовать способ доступа отдельно. Создание облачных ресурсов и деплой в эту задачу не разрешены.
+2. Для выбранного бота зарегистрировать origin и callback в BotFather, настроить открытие тестовой Mini App. Client Secret и bot token задать локально защищённым способом. В Git, чат и отчёт значения не помещать.
+3. Выбрать тестовый аккаунт и целевые устройства, пройти согласие и отказ при запросе телефона, открыть бота и Mini App. В отчёт передать только обезличенные результаты. Не сохранять токены, cookie, initData, телефон, реальные ID и полные URL callback с параметрами.
 
-AC-01.
+## Приёмка и передача
 
-## Команды / тесты
-
-```bash
-npm ci
-npm run typecheck
-npm run lint
-npm run test
-npm run build
-npx wrangler d1 migrations apply DB --local
-npx wrangler dev   # затем curl http://localhost:8787/api/v1/health → {"ok":true}
-npm ls             # нет peer-конфликтов
-```
-
-## Блокеры / зависимости
-
-TSK-001 DONE. Секреты и облако для TSK-002 не нужны. При несовместимости версий или необходимости выйти за разрешённые пути — STOP, эскалация Lead/владельцу.
-
-## Зафиксировано для TSK-003
-
-Проверить на реальном Telegram-аккаунте фактические OIDC claims: `id` (числовой Telegram user id, соответствие Bot API `from.id`) vs `sub` (OIDC subject), `phone_number` + `phone_number_verified`; поддержку `nonce` в manual flow (JS-библиотека поддерживает); отсутствие UserInfo endpoint (работать только с id_token). Cookies в Telegram webview — отдельный spike.
-
-## Бюджет
-
-Только локальные `npm install`; без платных ресурсов; минимальный diff; не читать весь репозиторий.
+Сейчас AC-02 **NOT RUN** для реального входа. Для каждого сценария записать среду, команду или действие, ожидаемый и фактический результат, PASS/FAIL/NOT RUN и причину пропуска. Синтетические результаты и discovery отмечать отдельно от результатов на устройствах. Lead проверяет стенд, вывод и матрицу AC-02. При пробеле или расхождении фиксирует блокер и вопрос владельцу. Переход к TSK-004 требует отдельного задания.

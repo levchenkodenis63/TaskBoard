@@ -1,12 +1,12 @@
 # TaskBoard — backlog разработки
 
-Это backlog для разработчиков, не реальные задачи будущих пользователей. ID не менять. Статусы: BACKLOG, IN_PROGRESS, DONE. Активная задача определяется CURRENT_TASK.md; наличие строки не разрешает работу. Приоритеты BLOCKER, CRITICAL, MAJOR, NORMAL, LOW. Начальный статус всех задач BACKLOG — разработка не запускалась.
+Это backlog для разработчиков, не реальные задачи будущих пользователей. ID не менять. Статусы: BACKLOG, IN_PROGRESS, DONE. Активная задача определяется CURRENT_TASK.md; наличие строки не разрешает работу. Приоритеты BLOCKER, CRITICAL, MAJOR, NORMAL, LOW.
 
 | ID | Приоритет | Статус | Роль | Зависимости | Цель / результат | Приёмка |
 |---|---|---|---|---|---|---|
 | TSK-001 | BLOCKER | DONE | Lead | — | Ревью стартовой документации, проверка стека и контракта, узкий handoff bootstrap/auth spike | AC-00 |
-| TSK-002 | BLOCKER | BACKLOG | Developer | 001 | Scaffold Worker + SPA, shared types, локальная D1, миграции, scripts, health, test harness | AC-01 |
-| TSK-003 | BLOCKER | BACKLOG | Developer/Lead | 002 | Auth spike: Telegram OIDC phone, связь OIDC/Bot ID, Mini App initData, cookies на клиентах. Проверить фактические OIDC claims (`id` vs `sub`, `phone_number`, `phone_number_verified`) и поддержку `nonce`. Отдельное решение о доступе к тестовому облаку | AC-02 |
+| TSK-002 | BLOCKER | DONE | Developer | 001 | Scaffold Worker + SPA, shared types, локальная D1, миграции, scripts, health, test harness | AC-01 |
+| TSK-003 | BLOCKER | IN_PROGRESS | Developer/Lead | 002 | Auth spike: Telegram OIDC phone, связь OIDC/Bot ID, Mini App initData, cookies на клиентах. Проверить фактические OIDC claims (`id` vs `sub`, `phone_number`, `phone_number_verified`) и поддержку `nonce`. Отдельное решение о доступе к тестовому облаку | AC-02 |
 | TSK-004 | CRITICAL | BACKLOG | Developer | 003 | Auth implementation, user mapping, sessions, logout, CSRF, ownership middleware | AC-03, AC-04 |
 | TSK-005 | CRITICAL | BACKLOG | Developer | 002,004 | TaskService + CRUD API, per-user numbering, validation, version conflicts, isolation | AC-05–08 |
 | TSK-006 | MAJOR | BACKLOG | Developer | 005 | React board, карточки, группировка, счётчики, сворачивание, DnD, accessible status menu | AC-09–11 |
@@ -19,11 +19,11 @@
 
 ## Порядок исполнения
 
-TSK-001 завершён; начать 002, затем 003. Auth spike стоит раньше UI, чтобы не обнаружить несовместимость login после разработки. После 005 UI и бот логически независимы, но по умолчанию выполнять последовательно, чтобы не раздувать контекст/расходы. Параллельность — только с выделенными путями и согласованием владельца. Диапазоны ID в зависимостях включительны. Lead уточняет критерии и allowed files для каждого задания.
+TSK-001 и TSK-002 завершены. Владелец принял TSK-002 после двух независимых ревью: AC-01 PASS, 28/28 тестов, коммит `1acc481`. Активна TSK-003. Auth spike стоит раньше UI, чтобы не обнаружить несовместимость login после разработки. После 005 UI и бот логически независимы, но по умолчанию выполнять последовательно, чтобы не раздувать контекст/расходы. Параллельность — только с выделенными путями и согласованием владельца. Диапазоны ID в зависимостях включительны. Lead уточняет критерии и allowed files для каждого задания.
 
 ## Блокеры и дефекты
 
-На старте нет подтверждённых технических дефектов, поскольку кода нет. Открытые вопросы для 001/003: реальный сценарий первого входа из бота на мобильном устройстве; проверка Telegram claims и cookies Mini App; совместимость пакетов Workers; доступность Cloudflare и Telegram для целевых пользователей; необходимые bot/account credentials (не помещать сюда). Любая блокирующая проблема фиксируется как `ID / priority / status / симптом / ожидаемое / шаги / критерий / зависимость`. Не начинать автоматически.
+Вопросы для проверки в TSK-003: реальный сценарий первого входа из бота на мобильном устройстве; проверка Telegram claims и cookies Mini App; доступность Cloudflare и Telegram для целевых пользователей; необходимые bot/account credentials (не помещать сюда). Любая блокирующая проблема фиксируется как `ID / priority / status / симптом / ожидаемое / шаги / критерий / зависимость`. Не начинать автоматически.
 
 ## Кандидаты вне MVP — не начинать
 
