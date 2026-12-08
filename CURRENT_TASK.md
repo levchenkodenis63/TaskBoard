@@ -1,52 +1,104 @@
-# CURRENT_TASK — TSK-001
+# CURRENT_TASK — TSK-002
 
-**Title:** Architecture & bootstrap readiness review
+**Title:** Bootstrap scaffold: Worker + SPA, shared types, local D1, migrations, scripts, health, test harness
 **Priority:** BLOCKER
-**Status:** BACKLOG — готово к рассмотрению Lead, не реализация
-**Role:** Technical Lead (DeepSeek Pro)
-**Dependencies:** нет
-**Scope:** только анализ и подготовка следующего точного задания
+**Status:** BACKLOG — утверждено владельцем, готово к передаче Developer
+**Role:** Developer (DeepSeek Flash + Economy Developer)
+**Dependencies:** TSK-001 (DONE)
+**Scope:** только scaffold по ARCHITECTURE §1–2; не реализация функций MVP
 
 ## Цель
 
-Проверить стартовый пакет TaskBoard, не начинать писать приложение. Подготовить минимальный handoff TSK-002, который можно передать новой сессии Flash/Economy без чтения всех документов целиком. TSK-003 — обязательный auth spike до полномасштабной реализации авторизации/UI.
+Создать исполняемую пустую оболочку TaskBoard: один Cloudflare Worker (Hono) + один React/Vite SPA, общие типы, локальная D1 с начальной миграцией, scripts, health и минимальный test harness. AC-01 должен проходить локально.
 
-## Что прочитать
+## Не-цели
 
-Обязательно AGENTS.md, этот файл. Затем PRODUCT.md, ARCHITECTURE.md, API.md, релевантные AC-00–02, строки 001–003 BACKLOG. UI_SPEC и изображения — только если возникло конкретное противоречие. Не загружать весь каталог в контекст без причины.
+Auth/OIDC, initData, sessions, CSRF, CRUD задач, bot, Mini App, PWA, облачные ресурсы, production secrets, UI-фичи, любые задачи кроме scaffold. Не создавать KV/R2/Durable Objects/очереди/отдельные серверы. Не ослаблять безопасность production cookies.
 
-## Действия Lead
+## Разрешённые пути
 
-1. Проверить `git status` и состав пакета: документация существует физически, ссылки на три исходных макета корректны. Убедиться, что первый коммит документации согласован; если нет, предложить его владельцу, не коммитить самостоятельно.
-2. Проверить совместимость Workers/Static Assets/D1, Hono, React/Vite, Tailwind, dnd-kit, Vitest и Wrangler. Предложить фиксируемые версии и минимальную структуру проекта; сверить актуальные официальные источники. Не скачивать/устанавливать пакеты на этапе анализа без отдельного разрешения.
-3. Проверить контракт OIDC: profile id vs sub, телефон и согласие, linking с Bot API, подпись и state, flow Mini App, требования callback/redirect. Выделить риски и подготовить план TSK-003 с реальными проверками; никакого поддельного login в production.
-4. Сверить схемы D1 и API, atomic task numbering, optimistic concurrency и idempotency Telegram. Не добавлять микросервисы, Redis, LLM, команды, SMS или другие функции вне MVP.
-5. Сформировать handoff TSK-002: цели, не-цели, точный список разрешённых файлов/каталогов, команды, критерии AC-01, тесты, границы расходов. Отдельно перечислить вопросы владельцу только если реально блокируют работу. Не переходить к TSK-002 до согласования.
+- `package.json`, `package-lock.json`
+- `tsconfig.json`, `tsconfig.*.json`
+- `vite.config.ts`
+- `wrangler.jsonc`
+- `eslint.config.*`
+- `index.html` (корневой или `src/web/index.html` по выбранной структуре Vite)
+- `src/shared/**`
+- `src/worker/**`
+- `src/web/**`
+- `migrations/0001_init.sql`
+- `tests/**`
+- `public/**` (только минимальные статические assets scaffold; без PWA manifest/icons — они в TSK-010)
+- `.dev.vars.example`, `.env.example`
+- `.gitignore` (только добавление `*.tsbuildinfo` при необходимости)
 
-## Разрешённые изменения
+## Требуемый контекст (точные разделы)
 
-По умолчанию read-only. После согласования владельца — только `CURRENT_TASK.md`, `BACKLOG.md` и явно указанные документы с исправлениями противоречий. Никакого кода, создания облачных ресурсов, секретов, commit/push, установки зависимостей или деплоя в этой задаче. Git init/первый коммит — действие владельца или отдельно подтверждённое действие.
+`AGENTS.md`, этот файл, `ARCHITECTURE.md` §1–2, `API.md` §1–2 (типы и `/api/v1/health`), `ACCEPTANCE.md` AC-01.
 
-## Критерии завершения
+## Согласованные pinned-версии зависимостей
 
-AC-00 выполнен: согласованы стек, границы, ключевые контракты/риски; TSK-002 имеет исполнимое ТЗ с точными путями и проверками; план auth spike отделён от основной разработки; нерешённые вопросы отмечены; первый набор документации физически присутствует и план коммита согласован. Владелец принимает результат до смены статуса.
+| Пакет | Версия |
+|---|---|
+| react | 19.3.1 |
+| react-dom | 19.3.1 |
+| hono | 5.0.0 |
+| vite | 8.4.2 |
+| @vitejs/plugin-react | 6.3.1 |
+| @cloudflare/vite-plugin | 1.72.1 |
+| wrangler | 4.171.1 |
+| @cloudflare/workers-types | 5.20261207.1 |
+| tailwindcss | 4.3.5 |
+| @tailwindcss/vite | 4.3.5 |
+| @dnd-kit/core | 6.3.1 |
+| @dnd-kit/sortable | 10.0.0 |
+| @dnd-kit/utilities | 3.2.2 |
+| vitest | 5.1.2 |
+| typescript | 5.9.3 |
+| eslint | 10.16.0 |
+| typescript-eslint | 8.75.0 |
+| @types/react | 19.3.3 |
+| @types/react-dom | 19.3.0 |
+| @types/node | 24.19.4 |
 
-## Сообщение для новой сессии Lead (скопировать)
+В `package.json` использовать точные версии (не `latest`, не `^`/`~`). Фактическую совместимость Developer проверяет при установке и сборке; при конфликте — STOP и эскалация Lead/владельцу, матрицу молча не менять.
 
-> Ты Technical Lead проекта TaskBoard. Прочитай AGENTS.md и CURRENT_TASK.md. Выполни только TSK-001: проверь стартовую документацию и подготовь узкий handoff для Developer на TSK-002. Не реализуй приложение, не изменяй файлы и не создавай ресурсы до моего согласования. Контекст бери выборочно, отчёт короткий, укажи реальные блокеры и следующий шаг.
+## Шаги реализации
 
-## Handoff после согласования (заполняет Lead)
+1. `package.json` с pinned-версиями выше; `npm install` → `package-lock.json`.
+2. TypeScript strict; eslint + typescript-eslint; `vite.config.ts` с `@cloudflare/vite-plugin`; `wrangler.jsonc` c assets + binding D1 (имя DB согласовать с миграцией).
+3. `src/shared`: enums `Status`/`Priority`, DTO `Task`/`TaskSnapshot`/`Counts`, общая валидация (без секретов).
+4. `src/worker`: Hono entry, SPA fallback с исключениями `/api/*`, `/auth/*`, `/telegram/*`; `GET /api/v1/health` → `200 {"ok":true}` без данных инфраструктуры.
+5. `src/web`: минимальный React shell (`index.html`, пустая доска-заглушка), Tailwind подключён.
+6. `migrations/0001_init.sql`: таблицы `users`, `tasks`, `sessions`, `bot_state`, `bot_updates` по `ARCHITECTURE.md` §2; CHECK на enum и `CHECK(trim(summary) <> '')`; FK включены; без реальных данных/seed.
+7. `tests/`: 2–3 targeted smoke — enums/DTO валидация, health route, применение миграции к локальной D1.
+8. Scripts в `package.json`: `typecheck`, `lint`, `test`, `build`, `db:migrate:local`, `dev`.
 
-```text
-Task ID / title:
-Objective:
-Out of scope:
-Allowed paths:
-Required context (exact sections):
-Implementation steps:
-Acceptance IDs:
-Commands / tests:
-Dependencies / blockers:
-Budget constraints:
-Approval: pending / approved
+## Приёмка
+
+AC-01.
+
+## Команды / тесты
+
+```bash
+npm ci
+npm run typecheck
+npm run lint
+npm run test
+npm run build
+npx wrangler d1 migrations apply DB --local
+npx wrangler dev   # затем curl http://localhost:8787/api/v1/health → {"ok":true}
+npm ls             # нет peer-конфликтов
 ```
+
+## Блокеры / зависимости
+
+TSK-001 DONE. Секреты и облако для TSK-002 не нужны. При несовместимости версий или необходимости выйти за разрешённые пути — STOP, эскалация Lead/владельцу.
+
+## Зафиксировано для TSK-003
+
+Проверить на реальном Telegram-аккаунте фактические OIDC claims: `id` (числовой Telegram user id, соответствие Bot API `from.id`) vs `sub` (OIDC subject), `phone_number` + `phone_number_verified`; поддержку `nonce` в manual flow (JS-библиотека поддерживает); отсутствие UserInfo endpoint (работать только с id_token). Cookies в Telegram webview — отдельный spike.
+
+## Бюджет
+
+Только локальные `npm install`; без платных ресурсов; минимальный diff; не читать весь репозиторий.
