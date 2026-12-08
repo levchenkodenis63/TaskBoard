@@ -33,6 +33,32 @@
 
 TypeScript, Hono, React/Vite, Tailwind, dnd-kit (или совместимый пакет после проверки Lead), Vitest, Cloudflare Workers/Static Assets/D1, Telegram Bot API, Telegram OIDC, Wrangler. Один репозиторий, один backend, одна production БД. Цель — бесплатные тарифы; не подключать платные ресурсы без согласования.
 
+## Локальный запуск
+
+Требования: Node.js 24.x (`engines.node: ^24.0.0`), npm 11.x. Секреты и облачные ресурсы для локальной работы не нужны.
+
+```bash
+npm ci                    # установка зависимостей строго по package-lock.json
+npm run db:migrate:local  # применить migrations/ к локальной D1 (.wrangler/state)
+```
+
+Два режима разработки:
+
+| Команда | Порт | Назначение |
+|---|---|---|
+| `npm run dev` | 5173 | Vite dev + Worker в workerd через `@cloudflare/vite-plugin`: HMR, `dist/` не нужен |
+| `npx wrangler dev` | 8787 | Worker + уже собранные Static Assets из `dist/client`; требует предварительного `npm run build` |
+
+Health-проверка: `curl http://localhost:5173/api/v1/health` (Vite) или `curl http://localhost:8787/api/v1/health` (Wrangler) → `{"ok":true}`. Маршруты `/api/*`, `/auth/*`, `/telegram/*` обслуживает Worker, остальные пути — SPA-оболочка.
+
+Проверки перед review:
+
+```bash
+npm run typecheck && npm run lint && npm run test && npm run build
+```
+
+Миграции применяются только вперёд: уже применённый файл в `migrations/` не редактируется.
+
 ## Приоритет документов
 
 Требования владельца и `PRODUCT.md` → критерии `ACCEPTANCE.md` → `UI_SPEC.md`, `ARCHITECTURE.md`, `API.md` → конкретный handoff. `AGENTS.md` регулирует процесс. При противоречии остановиться и запросить решение, не менять требования молча. `BACKLOG.md` не разрешает запуск задачи сам по себе.
