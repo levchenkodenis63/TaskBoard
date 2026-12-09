@@ -1,32 +1,334 @@
-import { STATUSES } from '../shared/enums';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import type { Task } from '../shared/dto';
+import { createApiClient } from './api/client';
+import { createBoardController, type BoardController, type BoardState } from './board/controller';
+import type { StorageLike } from './board/settings';
+import { isSearchActive } from './board/model';
+import { useBoardState } from './board/useBoard';
+import { BoardView } from './components/BoardView';
+import { ProjectsPanel, ProjectSelect } from './components/ProjectsPanel';
+import { QuickCreate } from './components/QuickCreate';
+import { TaskEditorDialog } from './components/TaskEditorDialog';
+import { ProjectDialog } from './components/ProjectDialog';
+import { BUTTON_BASE, FOCUS_RING } from './components/primitives';
 
-/**
- * Минимальная оболочка scaffold: пустая доска-заглушка.
- * Реальные представления (Board/Compact) — отдельные задачи MVP.
- */
+function browserStorage(): StorageLike | null {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+type EditorState = { mode: 'create' } | { mode: 'edit'; task: Task } | null;
+type ProjectDialogState = { mode: 'create' } | { mode: 'edit'; id: string } | null;
+
+/** Единственная точка входа SPA: сессия, доска, проекты и редакторы. */
 export function App() {
-  return (
-    <div className="flex min-h-screen flex-col bg-slate-50 text-slate-900 dark:bg-slate-900 dark:text-slate-100">
-      <header className="border-b border-slate-200 px-4 py-3 dark:border-slate-700">
-        <h1 className="text-lg font-semibold">TaskBoard</h1>
-      </header>
-      <main className="flex-1 px-4 py-6">
-        <p className="mb-4 text-sm text-slate-600 dark:text-slate-400">
-          Каркас приложения. Задачи и авторизация появятся в следующих задачах.
+  const controller = useMemo(
+    () => createBoardController({ client: createApiClient(), storage: browserStorage() }),
+    [],
+  );
+  const state = useBoardState(controller);
+
+  useEffect(() => {
+    void controller.start();
+  }, [controller]);
+
+  useEffect(() => {
+    const refresh = () => {
+      if (document.visibilityState === 'visible') void controller.refresh();
+    };
+    const onOnline = () => void controller.refresh();
+    window.addEventListener('online', onOnline);
+    window.addEventListener('focus', refresh);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('focus', refresh);
+    };
+  }, [controller]);
+
+  if (state.session === 'loading') {
+    return (
+      <SessionFrame>
+        <p role="status" className="text-sm text-[var(--tb-muted)]">
+          Загрузка…
         </p>
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-          {STATUSES.map((status) => (
-            <section
-              key={status}
-              aria-label={status}
-              className="rounded-lg border border-dashed border-slate-300 p-4 text-center text-sm text-slate-500 dark:border-slate-600 dark:text-slate-400"
+      </SessionFrame>
+    );
+  }
+
+  if (state.session === 'anonymous' || state.session === 'expired') {
+    return (
+      <SessionFrame>
+        <p className="mb-2 text-sm text-[var(--tb-muted)]">
+          {state.session === 'expired'
+            ? 'Сессия истекла. Войдите снова, чтобы увидеть свою доску.'
+            : state.logoutPending
+              ? 'Приватные данные убраны с экрана, но сервер не подтвердил выход.'
+              : 'Войдите через Telegram, чтобы открыть свою доску задач.'}
+        </p>
+        {state.logoutPending ? (
+          <div className="mb-4 flex flex-col items-center gap-2">
+            <p role="alert" className="text-xs text-[var(--tb-danger)]">
+              {state.logoutError ?? 'Выход не подтверждён сервером.'}
+            </p>
+            <button
+              type="button"
+              className={BUTTON_BASE}
+              onClick={() => void controller.retryLogout()}
             >
-              {status}
-              <span className="mt-2 block text-xs">пусто</span>
-            </section>
-          ))}
+              Повторить выход
+            </button>
+          </div>
+        ) : null}
+        <a
+          href="/auth/telegram/start"
+          className="inline-flex min-h-[44px] items-center justify-center rounded-lg bg-[var(--tb-accent)] px-4 text-sm font-semibold text-white"
+        >
+          Войти через Telegram
+        </a>
+      </SessionFrame>
+    );
+  }
+
+  if (state.session === 'error') {
+    return (
+      <SessionFrame>
+        <p role="alert" className="mb-4 text-sm text-[var(--tb-danger)]">
+          {state.sessionMessage ?? 'Не удалось проверить сессию'}
+        </p>
+        <button type="button" className={BUTTON_BASE} onClick={() => void controller.retrySession()}>
+          Повторить
+        </button>
+      </SessionFrame>
+    );
+  }
+
+  return <BoardScreen controller={controller} state={state} />;
+}
+
+function SessionFrame({ children }: { children: ReactNode }) {
+  return (
+    <div className="flex min-h-screen flex-col items-center justify-center bg-[var(--tb-bg)] p-4 text-[var(--tb-fg)]">
+      <div className="w-full max-w-md rounded-2xl border border-[var(--tb-line)] bg-[var(--tb-surface)] p-6 text-center">
+        <h1 className="mb-2 text-2xl font-bold tracking-tight">TaskBoard</h1>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function BoardScreen({ controller, state }: { controller: BoardController; state: BoardState }) {
+  const [editor, setEditor] = useState<EditorState>(null);
+  const [projectDialog, setProjectDialog] = useState<ProjectDialogState>(null);
+
+  const openTask = (task: Task) => {
+    setEditor({ mode: 'edit', task });
+    // Чтение по UUID: карточка может быть вне текущего поиска или страницы.
+    void controller.loadTask(task.id);
+  };
+
+  const filter = state.filter;
+  const activeProject =
+    filter.kind === 'project'
+      ? state.projects.find((project) => project.id === filter.id) ?? null
+      : null;
+  const title =
+    state.filter.kind === 'all'
+      ? 'Все задачи'
+      : state.filter.kind === 'none'
+        ? 'Без проекта'
+        : activeProject?.name ?? 'Проект';
+
+  const dialogProject =
+    projectDialog?.mode === 'edit'
+      ? state.projects.find((project) => project.id === projectDialog.id)
+      : undefined;
+
+  return (
+    <div className="flex min-h-screen flex-col bg-[var(--tb-bg)] text-[var(--tb-fg)]">
+      <header className="flex min-h-[56px] flex-wrap items-center gap-2 border-b border-[var(--tb-line)] bg-[var(--tb-surface)] px-3 py-2 sm:gap-3 sm:px-5">
+        <h1 className="text-lg font-bold tracking-tight">TaskBoard</h1>
+        <div className="order-3 w-full min-w-0 sm:order-none sm:w-auto sm:flex-1">
+          <SearchField controller={controller} state={state} />
         </div>
-      </main>
+        <button type="button" className={BUTTON_BASE} onClick={() => void controller.logout()}>
+          Выйти
+        </button>
+      </header>
+
+      <div className="flex min-h-0 flex-1 flex-col md:flex-row">
+        <aside className="hidden w-[224px] shrink-0 border-r border-[var(--tb-line)] bg-[var(--tb-surface)] p-3 md:block">
+          <ProjectsPanel
+            controller={controller}
+            state={state}
+            onCreateProject={() => setProjectDialog({ mode: 'create' })}
+            onEditProject={(project) => setProjectDialog({ mode: 'edit', id: project.id })}
+          />
+        </aside>
+
+        <main className="min-w-0 flex-1 p-3 sm:p-5">
+          <div className="mb-3 flex flex-wrap items-start gap-2">
+            <div className="min-w-0">
+              <h2 className="text-xl font-bold tracking-tight">{title}</h2>
+              <p className="text-xs text-[var(--tb-muted)]">
+                {isSearchActive(state.query)
+                  ? 'Результаты поиска по всем статусам и датам'
+                  : 'Завершённые задачи — за выбранный период'}
+              </p>
+            </div>
+            <div className="ml-auto flex flex-wrap gap-2">
+              <button
+                type="button"
+                className={BUTTON_BASE}
+                onClick={() => controller.setAllGroupsCollapsed(true)}
+              >
+                Свернуть всё
+              </button>
+              <button
+                type="button"
+                className={BUTTON_BASE}
+                onClick={() => controller.setAllGroupsCollapsed(false)}
+              >
+                Развернуть всё
+              </button>
+              <button
+                type="button"
+                className={BUTTON_BASE}
+                aria-label="Обновить данные"
+                onClick={() => void controller.refresh()}
+              >
+                <span aria-hidden="true">⟳</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="mb-3 md:hidden">
+            <ProjectSelect controller={controller} state={state} />
+          </div>
+
+          <div className="mb-3 flex flex-wrap items-start gap-2">
+            <QuickCreate controller={controller} state={state} onOpenTask={openTask} />
+            <button
+              type="button"
+              className={BUTTON_BASE}
+              onClick={() => setEditor({ mode: 'create' })}
+            >
+              <span aria-hidden="true">＋</span> Задача
+            </button>
+          </div>
+
+          <BoardView controller={controller} state={state} onOpenTask={openTask} />
+        </main>
+      </div>
+
+      <Notices controller={controller} state={state} />
+
+      {editor ? (
+        <TaskEditorDialog
+          mode={editor.mode}
+          task={editor.mode === 'edit' ? editor.task : undefined}
+          controller={controller}
+          state={state}
+          initialProjectId={state.filter.kind === 'project' ? state.filter.id : null}
+          onClose={() => setEditor(null)}
+        />
+      ) : null}
+
+      {projectDialog ? (
+        <ProjectDialog
+          mode={projectDialog.mode}
+          project={dialogProject}
+          controller={controller}
+          state={state}
+          onClose={() => setProjectDialog(null)}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function SearchField({ controller, state }: { controller: BoardController; state: BoardState }) {
+  const hasText = state.searchInput.length > 0 || state.query.length > 0;
+  return (
+    <div className="relative flex items-center">
+      <label htmlFor="board-search" className="sr-only">
+        Поиск по задачам
+      </label>
+      <input
+        id="board-search"
+        type="search"
+        role="searchbox"
+        value={state.searchInput}
+        placeholder="Поиск по задачам"
+        onChange={(event) => controller.setSearchInput(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter') {
+            event.preventDefault();
+            void controller.submitSearch();
+          } else if (event.key === 'Escape') {
+            void controller.clearSearch();
+          }
+        }}
+        className={`min-h-[38px] w-full rounded-lg border border-[var(--tb-line)] bg-[var(--tb-surface)] px-3 pr-9 text-sm sm:w-[260px] ${FOCUS_RING}`}
+      />
+      {hasText ? (
+        <button
+          type="button"
+          aria-label="Очистить поиск"
+          onClick={() => void controller.clearSearch()}
+          className={`absolute right-1 rounded px-2 py-1 text-[var(--tb-muted)] ${FOCUS_RING}`}
+        >
+          <span aria-hidden="true">×</span>
+        </button>
+      ) : null}
+      {state.searchPending ? (
+        <span className="sr-only" role="status">
+          Идёт поиск
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+function Notices({ controller, state }: { controller: BoardController; state: BoardState }) {
+  if (state.notices.length === 0) return null;
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="fixed bottom-4 left-1/2 z-40 flex w-[min(92vw,440px)] -translate-x-1/2 flex-col gap-2"
+    >
+      {state.notices.map((notice) => (
+        <div
+          key={notice.id}
+          className={`flex flex-wrap items-center gap-2 rounded-lg border bg-[var(--tb-surface)] px-3 py-2 text-xs shadow-lg ${
+            notice.kind === 'error' ? 'border-[var(--tb-danger)]' : 'border-[var(--tb-line)]'
+          }`}
+        >
+          <span className={notice.kind === 'error' ? 'text-[var(--tb-danger)]' : undefined}>
+            {notice.message}
+          </span>
+          {notice.needsRefresh ? (
+            <button
+              type="button"
+              className={`${BUTTON_BASE} min-h-[26px] px-2 text-[11px]`}
+              onClick={() => void controller.refresh()}
+            >
+              Обновить
+            </button>
+          ) : null}
+          <button
+            type="button"
+            aria-label="Скрыть сообщение"
+            className={`ml-auto rounded px-1 text-[var(--tb-muted)] ${FOCUS_RING}`}
+            onClick={() => controller.dismissNotice(notice.id)}
+          >
+            <span aria-hidden="true">×</span>
+          </button>
+        </div>
+      ))}
     </div>
   );
 }

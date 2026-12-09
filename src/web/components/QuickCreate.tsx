@@ -1,0 +1,119 @@
+import { useRef, useState } from 'react';
+import type { Task } from '../../shared/dto';
+import { NEW_TASK_KEY, type BoardController, type BoardState } from '../board/controller';
+import { BUTTON_BASE, FOCUS_RING } from './primitives';
+
+export interface QuickCreateProps {
+  controller: BoardController;
+  state: BoardState;
+  onOpenTask: (task: Task) => void;
+}
+
+function resultMessage(result: { status: string; message?: string }): string | null {
+  if ('message' in result && typeof result.message === 'string') return result.message;
+  if (result.status === 'unauthorized') return 'Сессия истекла — войдите снова';
+  if (result.status === 'unknown') return 'Результат создания неизвестен';
+  return null;
+}
+
+/**
+ * Быстрый ввод: одно поле Summary, Enter или кнопка. Пустой ввод и Enter во
+ * время IME composition не создают задачу; проект наследуется из фильтра.
+ */
+export function QuickCreate({ controller, state, onOpenTask }: QuickCreateProps) {
+  const [value, setValue] = useState('');
+  const [created, setCreated] = useState<Task | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const composingRef = useRef(false);
+  const pending = state.pending[NEW_TASK_KEY] === true;
+  const canSubmit = value.trim().length > 0 && !pending;
+
+  const submit = async () => {
+    if (!canSubmit || composingRef.current) return;
+    setError(null);
+    const result = await controller.quickCreate(value);
+    if (result.status === 'created') {
+      setValue('');
+      setCreated(result.task);
+      return;
+    }
+    if (result.status === 'in_flight' || result.status === 'stale') return;
+    setError(resultMessage(result) ?? 'Не удалось создать задачу');
+  };
+
+  const filter = state.filter;
+  const inheritedProject =
+    filter.kind === 'project'
+      ? state.projects.find((project) => project.id === filter.id) ?? null
+      : null;
+
+  return (
+    <div className="min-w-[200px] flex-1">
+      <div className="flex gap-2">
+        <label className="sr-only" htmlFor="quick-create-input">
+          Новая задача: Summary
+        </label>
+        <input
+          id="quick-create-input"
+          value={value}
+          placeholder={
+            inheritedProject ? `Новая задача в «${inheritedProject.name}»` : 'Новая задача: Summary'
+          }
+          onChange={(event) => setValue(event.target.value)}
+          onCompositionStart={() => {
+            composingRef.current = true;
+          }}
+          onCompositionEnd={() => {
+            composingRef.current = false;
+          }}
+          onKeyDown={(event) => {
+            if (event.key !== 'Enter') return;
+            // Enter во время IME composition только подтверждает ввод.
+            if (event.nativeEvent.isComposing || composingRef.current) return;
+            event.preventDefault();
+            void submit();
+          }}
+          className={`min-h-[38px] w-full min-w-0 rounded-lg border border-[var(--tb-line)] bg-[var(--tb-surface)] px-3 text-sm ${FOCUS_RING}`}
+        />
+        <button
+          type="button"
+          onClick={() => void submit()}
+          disabled={!canSubmit}
+          className={`${BUTTON_BASE} min-h-[38px] font-semibold disabled:opacity-50`}
+        >
+          Создать
+        </button>
+      </div>
+
+      {error ? (
+        <p role="alert" className="mt-1 text-xs text-[var(--tb-danger)]">
+          {error}
+        </p>
+      ) : null}
+
+      {created ? (
+        <p role="status" className="mt-1 flex flex-wrap items-center gap-2 text-xs text-[var(--tb-muted)]">
+          <span>{`Задача ${created.key} создана`}</span>
+          <button
+            type="button"
+            onClick={() => {
+              onOpenTask(created);
+              setCreated(null);
+            }}
+            className={`rounded px-1 underline ${FOCUS_RING}`}
+          >
+            Открыть
+          </button>
+          <button
+            type="button"
+            aria-label="Скрыть подтверждение"
+            onClick={() => setCreated(null)}
+            className={`rounded px-1 ${FOCUS_RING}`}
+          >
+            ×
+          </button>
+        </p>
+      ) : null}
+    </div>
+  );
+}
