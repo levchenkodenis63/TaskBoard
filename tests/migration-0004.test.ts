@@ -89,7 +89,7 @@ describe('migrations/0004_completed_at.sql', () => {
     expect(indexes).toEqual(expect.arrayContaining(['idx_tasks_user_status_completed_at']));
   });
 
-  it('новая пустая БД проходит все четыре миграции по порядку', () => {
+  it('новая пустая БД проходит миграции по порядку', () => {
     const fresh = new DatabaseSync(':memory:');
     try {
       fresh.exec('PRAGMA foreign_keys = ON;');

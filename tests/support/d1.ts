@@ -14,6 +14,7 @@ const MIGRATIONS = [
   '0002_auth_flows.sql',
   '0003_projects.sql',
   '0004_completed_at.sql',
+  '0005_project_color_check.sql',
 ] as const;
 const MIGRATIONS_DIR = join(import.meta.dirname, '..', '..', 'migrations');
 
