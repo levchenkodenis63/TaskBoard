@@ -172,7 +172,9 @@ export class Harness {
     return this.database.sqlite.prepare(query).all(...(params as never[])) as T[];
   }
 
-  count(table: 'users' | 'sessions' | 'tasks' | 'auth_flows' | 'used_init_data'): number {
+  count(
+    table: 'users' | 'sessions' | 'tasks' | 'projects' | 'auth_flows' | 'used_init_data',
+  ): number {
     const row = this.database.sqlite
       .prepare(`SELECT COUNT(*) AS count FROM ${table}`)
       .get() as { count: number };

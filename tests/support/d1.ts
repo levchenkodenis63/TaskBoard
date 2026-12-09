@@ -9,7 +9,12 @@ import type { Env } from '../../src/worker/env';
  * данных без облачной БД и без изменения локальной БД владельца.
  */
 
-const MIGRATIONS = ['0001_init.sql', '0002_auth_flows.sql'] as const;
+const MIGRATIONS = [
+  '0001_init.sql',
+  '0002_auth_flows.sql',
+  '0003_projects.sql',
+  '0004_completed_at.sql',
+] as const;
 const MIGRATIONS_DIR = join(import.meta.dirname, '..', '..', 'migrations');
 
 export interface D1StatementResult {
@@ -29,6 +34,11 @@ export interface D1StatementResult {
 /** Минимум, который нужен batch: выполнить подготовленный statement. */
 interface BatchStatement {
   run(): Promise<D1StatementResult>;
+  /** Синхронное выполнение, чтобы транзакция не растягивалась на microtasks. */
+  runSync?(): D1StatementResult;
+  /** Для RETURNING: вычитать строки тем же синхронным батчем. */
+  allSync?(): D1StatementResult;
+  sql?(): string;
 }
 
 class SqliteStatement {
@@ -61,6 +71,10 @@ class SqliteStatement {
   }
 
   async all<T>(): Promise<D1StatementResult> {
+    return this.allSync<T>();
+  }
+
+  allSync<T>(): D1StatementResult {
     const rows = this.#sqlite.prepare(this.#sql).all(...(this.#params as never[]));
     return {
       success: true,
@@ -77,7 +91,7 @@ class SqliteStatement {
     };
   }
 
-  async run(): Promise<D1StatementResult> {
+  runSync(): D1StatementResult {
     const info = this.#sqlite.prepare(this.#sql).run(...(this.#params as never[]));
     const changes = Number(info.changes);
     return {
@@ -94,6 +108,10 @@ class SqliteStatement {
       },
     };
   }
+
+  async run(): Promise<D1StatementResult> {
+    return this.runSync();
+  }
 }
 
 class SqliteD1 {
@@ -108,12 +126,19 @@ class SqliteD1 {
   }
 
   async batch(statements: readonly BatchStatement[]): Promise<D1StatementResult[]> {
-    this.#sqlite.exec('BEGIN');
+    this.#sqlite.exec('BEGIN IMMEDIATE');
     try {
-      const results: D1StatementResult[] = [];
-      for (const statement of statements) {
-        results.push(await statement.run());
-      }
+      const results = statements.map((statement) => {
+        const sql = typeof statement.sql === 'function' ? statement.sql() : '';
+        const readsRows = /\bRETURNING\b/i.test(sql) || /^\s*(SELECT|WITH)\b/i.test(sql);
+        if (readsRows && typeof statement.allSync === 'function') {
+          return statement.allSync();
+        }
+        if (typeof statement.runSync === 'function') {
+          return statement.runSync();
+        }
+        throw new Error('batch statement lacks sync executor');
+      });
       this.#sqlite.exec('COMMIT');
       return results;
     } catch (error) {
@@ -166,6 +191,11 @@ export function createTestDatabase(options: TestDatabaseOptions = {}): TestDatab
   };
 }
 
+/** D1-обёртка вокруг отдельного подключения node:sqlite для гонок. */
+export function sqliteD1(sqlite: DatabaseSync): D1Database {
+  return new SqliteD1(sqlite) as unknown as D1Database;
+}
+
 export interface TestEnvOptions {
   readonly appOrigin?: string;
   readonly oidcIssuer?: string;
@@ -180,6 +210,7 @@ interface StatementLike {
   first<T>(columnName?: string): Promise<T | null>;
   all(): Promise<D1StatementResult>;
   run(): Promise<D1StatementResult>;
+  runSync?(): D1StatementResult;
 }
 
 /**
@@ -202,6 +233,9 @@ export function createFailingDatabase(inner: D1Database, sqlIncludes: string): D
       bind: () => prepare(sql),
       first: <T>(columnName?: string) => statement.first<T>(columnName),
       all: () => statement.all(),
+      runSync: () => {
+        throw new Error('simulated D1 failure');
+      },
       run: async () => {
         throw new Error('simulated D1 failure');
       },

@@ -24,7 +24,7 @@ describe('worker routes', () => {
   });
 
   it('неизвестный /api маршрут → JSON 404, без SPA fallback', async () => {
-    const response = await app.request('/api/v1/tasks', {}, createEnv());
+    const response = await app.request('/api/v1/unknown', {}, createEnv());
 
     expect(response.status).toBe(404);
     expect(response.headers.get('content-type')).toContain('application/json');

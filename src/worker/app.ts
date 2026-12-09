@@ -4,6 +4,8 @@ import type { AppVariables } from './types';
 import { type AppDependencies, defaultDependencies } from './deps';
 import { csrfProtection } from './middleware/csrf';
 import { registerAuthRoutes } from './routes/auth';
+import { registerProjectRoutes } from './routes/projects';
+import { registerTaskRoutes } from './routes/tasks';
 
 /**
  * Префиксы, которые всегда обслуживает Worker и которые не должны попадать
@@ -42,6 +44,10 @@ export function createApp(overrides: Partial<AppDependencies> = {}) {
 
   // Авторизация: OIDC start/callback, Mini App, me, logout (TSK-004).
   registerAuthRoutes(app, deps);
+
+  // CRUD задач и личных проектов (TSK-005).
+  registerTaskRoutes(app, deps);
+  registerProjectRoutes(app, deps);
 
   // Незарегистрированные API/auth/telegram маршруты — JSON 404, не index.html.
   for (const prefix of WORKER_ONLY_PREFIXES) {

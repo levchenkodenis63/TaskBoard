@@ -1,8 +1,8 @@
-import type { CreateTaskInput } from './dto';
+import type { CreateTaskInput, UpdateTaskInput } from './dto';
 import { DEFAULT_PRIORITY, DEFAULT_STATUS, isPriority, isStatus } from './enums';
 
 /**
- * Общая валидация входа без секретов и без побочных эффектов: API.md §1.
+ * Общая валидация входа без секретов и без побочных эффектов: API.md §1–2.
  * Ограничения 1–200 / 0–10 000 считаются в Unicode code points.
  */
 
@@ -14,10 +14,21 @@ export type ValidationResult<T> = { ok: true; value: T } | { ok: false; error: s
 const ok = <T>(value: T): ValidationResult<T> => ({ ok: true, value });
 const fail = <T>(error: string): ValidationResult<T> => ({ ok: false, error });
 
-const CREATE_TASK_FIELDS = ['summary', 'description', 'status', 'priority'] as const;
+const CREATE_TASK_FIELDS = ['summary', 'description', 'status', 'priority', 'projectId'] as const;
+const UPDATE_TASK_FIELDS = ['summary', 'description', 'status', 'priority', 'projectId', 'version'] as const;
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function codePointLength(value: string): number {
   return [...value].length;
+}
+
+function hasUnknownFields(
+  input: object,
+  allowed: readonly string[],
+): string | undefined {
+  const unknown = Object.keys(input).find((field) => !(allowed as readonly string[]).includes(field));
+  return unknown ? `unknown_field:${unknown}` : undefined;
 }
 
 /** Summary: trim, 1–200 code points, не обрезается молча. */
@@ -52,6 +63,29 @@ export function validatePriority(value: unknown): ValidationResult<CreateTaskInp
 }
 
 /**
+ * projectId: UUID либо null. Для PATCH undefined означает «поле не передано»,
+ * null — «снять проект». Существование и владение проверяет сервер в SQL.
+ */
+export function validateProjectId(
+  value: unknown,
+  options: { readonly allowUndefined: boolean } = { allowUndefined: false },
+): ValidationResult<string | null | undefined> {
+  if (value === undefined && options.allowUndefined) return ok(undefined);
+  if (value === undefined || value === null) return ok(null);
+  if (typeof value !== 'string') return fail('project_id_must_be_string');
+  if (!UUID_RE.test(value)) return fail('project_id_invalid');
+  return ok(value);
+}
+
+/** Version: положительное целое, старт 1. */
+export function validateVersion(value: unknown): ValidationResult<number> {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+    return fail('version_invalid');
+  }
+  return ok(value);
+}
+
+/**
  * Разбор тела POST /api/v1/tasks.
  * Отклоняет null, не-объекты, неизвестные поля и client-supplied id/key/version.
  */
@@ -60,13 +94,10 @@ export function parseCreateTaskInput(input: unknown): ValidationResult<CreateTas
     return fail('body_must_be_object');
   }
 
-  const record = input as Record<string, unknown>;
-  for (const field of Object.keys(record)) {
-    if (!(CREATE_TASK_FIELDS as readonly string[]).includes(field)) {
-      return fail(`unknown_field:${field}`);
-    }
-  }
+  const unknown = hasUnknownFields(input, CREATE_TASK_FIELDS);
+  if (unknown) return fail(unknown);
 
+  const record = input as Record<string, unknown>;
   const summary = validateSummary(record.summary);
   if (!summary.ok) return fail(summary.error);
 
@@ -79,10 +110,72 @@ export function parseCreateTaskInput(input: unknown): ValidationResult<CreateTas
   const priority = validatePriority(record.priority);
   if (!priority.ok) return fail(priority.error);
 
+  const projectId = validateProjectId(record.projectId);
+  if (!projectId.ok) return fail(projectId.error);
+
   return ok({
     summary: summary.value,
     description: description.value,
     status: status.value,
     priority: priority.value,
+    projectId: projectId.value as string | null,
   });
+}
+
+/**
+ * Разбор тела PATCH /api/v1/tasks/{id}. version обязателен, минимум одно
+ * редактируемое поле; projectId: null снимает связь, отсутствие сохраняет её.
+ */
+export function parseUpdateTaskInput(input: unknown): ValidationResult<UpdateTaskInput> {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    return fail('body_must_be_object');
+  }
+
+  const unknown = hasUnknownFields(input, UPDATE_TASK_FIELDS);
+  if (unknown) return fail(unknown);
+
+  const record = input as Record<string, unknown>;
+  const version = validateVersion(record.version);
+  if (!version.ok) return fail(version.error);
+
+  const result: UpdateTaskInput = { version: version.value };
+  let edits = 0;
+
+  if ('summary' in record) {
+    const summary = validateSummary(record.summary);
+    if (!summary.ok) return fail(summary.error);
+    result.summary = summary.value;
+    edits += 1;
+  }
+
+  if ('description' in record) {
+    const description = validateDescription(record.description);
+    if (!description.ok) return fail(description.error);
+    result.description = description.value;
+    edits += 1;
+  }
+
+  if ('status' in record) {
+    const status = validateStatus(record.status);
+    if (!status.ok) return fail(status.error);
+    result.status = status.value;
+    edits += 1;
+  }
+
+  if ('priority' in record) {
+    const priority = validatePriority(record.priority);
+    if (!priority.ok) return fail(priority.error);
+    result.priority = priority.value;
+    edits += 1;
+  }
+
+  if ('projectId' in record) {
+    const projectId = validateProjectId(record.projectId, { allowUndefined: true });
+    if (!projectId.ok) return fail(projectId.error);
+    result.projectId = projectId.value as string | null;
+    edits += 1;
+  }
+
+  if (edits === 0) return fail('no_editable_fields');
+  return ok(result);
 }

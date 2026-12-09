@@ -33,14 +33,21 @@ design/        # исходные референсы (не публиковат�
 | Таблица | Поля и ограничения |
 |---|---|
 | users | id TEXT PK (UUID), telegram_id TEXT UNIQUE NOT NULL, oidc_sub TEXT UNIQUE NOT NULL, phone TEXT NOT NULL, created_at TEXT, updated_at TEXT, next_task_no INTEGER NOT NULL DEFAULT 1 |
-| tasks | id TEXT PK (UUID), user_id TEXT NOT NULL FK users, task_no INTEGER NOT NULL, summary TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', status TEXT CHECK enum, priority TEXT CHECK enum, version INTEGER DEFAULT 1, created_at TEXT, updated_at TEXT; UNIQUE(user_id, task_no) |
+| projects | id TEXT PK, user_id FK users NOT NULL, name и name_key NOT NULL, color NOT NULL, version NOT NULL; UNIQUE(user_id,name_key) |
+| tasks | id TEXT PK (UUID), user_id TEXT NOT NULL FK users, project_id nullable FK projects, completed_at nullable UTC, task_no INTEGER NOT NULL, summary TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', status TEXT CHECK enum, priority TEXT CHECK enum, version INTEGER DEFAULT 1, created_at TEXT, updated_at TEXT; UNIQUE(user_id, task_no) |
 | sessions | token_hash TEXT PK, user_id TEXT FK, created_at TEXT, expires_at TEXT |
 | bot_state | user_id TEXT PK FK, action TEXT, task_id TEXT nullable, expires_at TEXT; только для явного пошагового редактирования |
 | bot_updates | update_id TEXT PK, processed_at TEXT; ограниченное хранение ключей дедупликации |
 
 Все даты UTC ISO 8601. ID Telegram сохранять как строку, не как 32-битное число. Номер задачи монотонный в пределах доски, не переиспользуется после удаления; формат TSK-001, TSK-1000. Выделение номера и INSERT — атомарная D1 batch/транзакционная операция, проверить конкурирующие запросы. Индексы tasks(user_id,status,priority,updated_at), sessions(expires_at), bot_updates(processed_at). Применять CHECK на допустимые enum и непустой summary; FK включены. Миграции только вперёд, без редактирования уже применённых SQL. Не хранить полный Telegram профиль. Bot tables — технические, не пользовательские сущности. Уточнить схему механизма idempotency до реализации; повтор update не должен создавать вторую задачу даже после ошибки отправки ответа.
 
-Сортировка: явный CASE по приоритету (`BLOCKER`=0, `CRITICAL`=1, `MAJOR`=2, `NORMAL`=3, `LOW`=4), затем created_at DESC, task_no DESC (текстовый enum сам по себе не даёт требуемый порядок). В запросах задачи всегда ограничены `user_id`; update/delete — WHERE id AND user_id AND version. Только подготовленные запросы, никаких SQL-строк из ввода. D1 — источник истины; при включении read replication проверить read-your-writes либо не включать её в MVP.
+Сортировка: явный CASE по приоритету (`BLOCKER`=0, `CRITICAL`=1, `MAJOR`=2, `NORMAL`=3, `LOW`=4), затем для DONE completed_at DESC, для остальных created_at DESC, task_no DESC (текстовый enum сам по себе не даёт требуемый порядок). В запросах задачи всегда ограничены `user_id`; update/delete — WHERE id AND user_id AND version. Только подготовленные запросы, никаких SQL-строк из ввода. D1 — источник истины; при включении read replication проверить read-your-writes либо не включать её в MVP.
+
+### Миграции и конкурентные записи TSK-005
+
+Отдельные новые миграции: 0003 добавляет проекты и nullable tasks.project_id, 0004 добавляет completed_at. Исходные задачи без проекта. Для прежних DONE использовать updated_at, при его отсутствии created_at, затем единое UTC-время миграции как документированный резерв. Это оценка исторической даты. Остальные completed_at равны NULL. Сохранить ID, номера, версии, даты, связи, индексы, ограничения, next_task_no и данные прочих таблиц. Проверять обновление заполненной схемы 0002 на одноразовой тестовой БД.
+
+Владельца проекта проверять в той же операции, которая назначает его задаче. DELETE проекта с предикатом owner/id/version атомарно снимает только его связи и повышает version/updated_at затронутых задач. Например, триггер на фактическое удаление строки внутри того же SQL-оператора. При stale DELETE или сбое ни одна задача не меняется. FK не должен каскадно удалять задачи. Статус, completed_at, version и updated_at меняются одной записью. Уникальность name_key обеспечивает БД, алгоритм ключа описан в API. Чтение списка и агрегатов для одного ответа должно видеть одно состояние БД.
 
 ## 3. Идентификация и безопасность
 
@@ -62,7 +69,7 @@ Telegram OIDC Authorization Code + PKCE S256. Запросить openid profile 
 
 ## 4. Синхронизация и PWA
 
-Одна БД. После mutation обновить/перечитать список и счётчики, при visibility/focus и каждые 30 сек на активной вкладке запросить изменения (первоначально полный личный snapshot; при росте нагрузки — пересмотреть с владельцем). Не опрашивать скрытые вкладки, не перекрывать запросы; backoff при 429/5xx. Optimistic UI допустим при rollback. Version в задачах для обнаружения stale writes, ответ 409 и перечитывание. Настройки темы, представления и свёрнутости — локальные, не обещать их перенос между устройствами. SW кэширует только публичные статические assets/оболочку; network only для API, auth и webhook. Logout очищает клиентское состояние задач; не хранить task payload на диске. Без сети показывать оболочку и offline state, не принимать изменения.
+Одна БД. После mutation обновить/перечитать список и счётчики, при visibility/focus и каждые 30 сек на активной вкладке запросить изменения (первая страница текущей выборки и актуальные счётчики, старые курсоры сбрасываются). Не опрашивать скрытые вкладки, не перекрывать запросы; backoff при 429/5xx. Optimistic UI допустим при rollback. Version в задачах для обнаружения stale writes, ответ 409 и перечитывание. Настройки темы, представления и свёрнутости — локальные, не обещать их перенос между устройствами. SW кэширует только публичные статические assets/оболочку; network only для API, auth и webhook. Logout очищает клиентское состояние задач; не хранить task payload на диске. Без сети показывать оболочку и offline state, не принимать изменения.
 
 ## 5. Окружения и деплой
 

@@ -35,6 +35,7 @@ describe('parseCreateTaskInput', () => {
         description: '',
         status: 'BACKLOG',
         priority: 'NORMAL',
+        projectId: null,
       },
     });
   });
@@ -54,6 +55,7 @@ describe('parseCreateTaskInput', () => {
         description: 'Описание',
         status: 'IN_PROGRESS',
         priority: 'BLOCKER',
+        projectId: null,
       },
     });
   });
