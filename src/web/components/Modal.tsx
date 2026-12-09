@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useEffect, useEffectEvent, useRef, type ReactNode } from 'react';
 import { FOCUS_RING } from './primitives';
 
 const FOCUSABLE =
@@ -17,6 +17,7 @@ export function Modal({
   closeLabel?: string;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const closeFromKeyboard = useEffectEvent(onClose);
 
   useEffect(() => {
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -28,7 +29,7 @@ export function Modal({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
-        onClose();
+        closeFromKeyboard();
         return;
       }
       if (event.key !== 'Tab' || !node) return;
@@ -51,7 +52,7 @@ export function Modal({
       document.removeEventListener('keydown', onKeyDown);
       previous?.focus();
     };
-  }, [onClose]);
+  }, []);
 
   return (
     <div className="fixed inset-0 z-30 flex items-start justify-center overflow-y-auto bg-black/50 p-4 sm:items-center">

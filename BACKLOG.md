@@ -10,6 +10,7 @@
 | TSK-004 | CRITICAL | DONE | Developer | 003 | Auth implementation, user mapping, sessions, logout, CSRF, ownership middleware | AC-03, AC-04 |
 | TSK-005 | CRITICAL | DONE | Developer | 002,004 | CRUD задач и личных проектов, назначение, номера/версии, изоляция, две миграции, серверная история DONE, поиск, страницы и счётчики. Финальное ревью APPROVED | AC-05–08 и AC-05P/06D/07P/08P/08H/08M |
 | TSK-006 | MAJOR | IN_PROGRESS | Developer | 005 | React board, карточки, группировка, счётчики, сворачивание, DnD, accessible status menu, фильтр проектов и история DONE. Реализация принята с оговоркой, ожидаются проверки на Cloudflare staging | AC-09–11 |
+| BUG-001 | MAJOR | DONE | Developer | TSK-006 | Сброс фокуса при создании проекта из формы задачи. Открыть «Новая задача» и начать вводить имя в поле «Поиск или новый проект». При обновлении формы фокус возвращался в Summary. Начальный фокус диалога устанавливается при открытии. | AC-13, AC-UI-PH. Имя проекта вводится целиком, Summary сохраняется, проект создаётся и назначается задаче. |
 | TSK-007 | MAJOR | BACKLOG | Developer | 006 | Compact View по референсу, quick create, editor, проекты и история в Compact/редакторе, поиск скрытых задач, темы, adaptive layout | AC-12–15 |
 | TSK-008 | CRITICAL | BACKLOG | Developer | 004,005 | Bot webhook, onboarding, быстрый ввод, меню, callbacks, редактирование, проекты и списки DONE, idempotency | AC-16–18 |
 | TSK-009 | MAJOR | BACKLOG | Developer | 003,004,007,008 | Mini App, общий frontend, безопасная привязка, deep links | AC-19 |

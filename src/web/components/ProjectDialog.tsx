@@ -52,7 +52,7 @@ export function ProjectDialog({ mode, project, controller, state, onClose }: Pro
 
   if (mode === 'edit' && !project) {
     return (
-      <Modal title="Проект недоступен" onClose={close}>
+      <Modal key="unavailable" title="Проект недоступен" onClose={close}>
         <p className="text-sm">
           Проект удалён или недоступен. Закройте диалог и обновите список проектов.
         </p>
@@ -188,7 +188,7 @@ export function ProjectDialog({ mode, project, controller, state, onClose }: Pro
 
   if (confirmDelete && project) {
     return (
-      <Modal title="Удалить проект?" onClose={close}>
+      <Modal key="confirm-delete" title="Удалить проект?" onClose={close}>
         <p className="text-sm">
           {`Удалить проект «${project.name}»? Задачи сохранятся и станут задачами без проекта.`}
         </p>

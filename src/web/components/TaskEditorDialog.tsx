@@ -213,7 +213,7 @@ export function TaskEditorDialog({
 
   if (confirmDelete && task) {
     return (
-      <Modal title="Удалить задачу?" onClose={close}>
+      <Modal key="confirm-delete" title="Удалить задачу?" onClose={close}>
         <p className="text-sm">
           {`Удалить задачу ${task.key} «${task.summary}»? Восстановить её будет нельзя.`}
         </p>
