@@ -42,7 +42,9 @@ import {
   type ProjectFilter,
   type TaskDraft,
   type TaskField,
+  type ThemePreference,
   type UiSettings,
+  type ViewPreference,
 } from './types';
 
 /**
@@ -104,6 +106,11 @@ export interface BoardState {
   projectsStatus: ReadStatus;
   projectsError: string | null;
   filter: ProjectFilter;
+  /**
+   * true — сохранённый фильтр проекта ждёт подтверждения в списке своих
+   * проектов: доска ещё не запрашивается, чтобы не показать чужие данные.
+   */
+  restoredFilterPending: boolean;
   query: string;
   searchInput: string;
   searchPending: boolean;
@@ -182,8 +189,13 @@ export interface BoardController {
   /** Повторяет неподтверждённый выход; вызывается только явным действием. */
   retryLogout(): Promise<void>;
   refresh(): Promise<void>;
+  /** Повторная сверка сохранённого фильтра проекта со списком своих проектов. */
+  retryRestoredFilter(): Promise<void>;
   selectProject(filter: ProjectFilter): void;
   setPeriod(period: DonePeriod): void;
+  setTheme(theme: ThemePreference): void;
+  setView(view: ViewPreference): void;
+  setCompactStatus(status: Status): void;
   setSearchInput(value: string): void;
   submitSearch(value?: string): Promise<void>;
   clearSearch(): Promise<void>;
@@ -278,6 +290,7 @@ function initialState(): BoardState {
     projectsStatus: 'idle',
     projectsError: null,
     filter: ALL_TASKS_FILTER,
+    restoredFilterPending: false,
     query: '',
     searchInput: '',
     searchPending: false,
@@ -461,14 +474,23 @@ class BoardControllerImpl implements BoardController {
         return;
       }
       const settings = loadUiSettings(this.storage, userId);
+      const restoredFilterPending = settings.projectFilter.kind === 'project';
       this.setState({
         session: 'ready',
         sessionMessage: null,
         userId,
         settings,
+        filter: settings.projectFilter,
+        restoredFilterPending,
         searchInput: '',
         query: '',
       });
+      if (restoredFilterPending) {
+        // Сохранённый UUID сначала сверяется со списком своих проектов, иначе
+        // доска могла бы запросить чужой или удалённый проект.
+        await this.verifyRestoredFilter(epoch);
+        return;
+      }
       void this.loadProjects();
       void this.loadBoard();
     } catch (error) {
@@ -551,6 +573,7 @@ class BoardControllerImpl implements BoardController {
       projectsStatus: 'idle',
       projectsError: null,
       filter: ALL_TASKS_FILTER,
+      restoredFilterPending: false,
       query: '',
       searchInput: '',
       searchPending: false,
@@ -795,9 +818,14 @@ class BoardControllerImpl implements BoardController {
 
   selectProject = (filter: ProjectFilter): void => {
     if (sameProjectFilter(this.state.filter, filter)) return;
+    // Выбор фильтра запоминается на устройстве: он восстанавливается по user.id.
+    const settings: UiSettings = { ...this.state.settings, projectFilter: filter };
+    this.persistSettings(settings);
     this.historyParams = null;
     this.setState(() => ({
+      settings,
       filter,
+      restoredFilterPending: false,
       history: emptyHistory(),
       board: emptyBoard(),
     }));
@@ -814,6 +842,28 @@ class BoardControllerImpl implements BoardController {
       history: emptyHistory(),
     });
     void this.loadBoard();
+  };
+
+  setTheme = (theme: ThemePreference): void => {
+    if (this.state.settings.theme === theme) return;
+    const settings: UiSettings = { ...this.state.settings, theme };
+    this.persistSettings(settings);
+    this.setState({ settings });
+  };
+
+  /** Ручной вид сохраняется; новые чтения не нужны — данные общие. */
+  setView = (view: ViewPreference): void => {
+    if (this.state.settings.view === view) return;
+    const settings: UiSettings = { ...this.state.settings, view };
+    this.persistSettings(settings);
+    this.setState({ settings });
+  };
+
+  setCompactStatus = (status: Status): void => {
+    if (this.state.settings.compactStatus === status) return;
+    const settings: UiSettings = { ...this.state.settings, compactStatus: status };
+    this.persistSettings(settings);
+    this.setState({ settings });
   };
 
   private persistSettings(settings: UiSettings): void {
@@ -1355,6 +1405,26 @@ class BoardControllerImpl implements BoardController {
   };
 
   /**
+   * Сверка сохранённого фильтра проекта (AC-15). Доска запрашивается только
+   * после подтверждённого списка своих проектов: пока проверка не удалась,
+   * фильтр сохраняется, доска не читается, повтор доступен пользователю.
+   */
+  private async verifyRestoredFilter(epoch: number): Promise<void> {
+    const ok = await this.loadProjects();
+    if (epoch !== this.sessionEpoch || this.state.session !== 'ready') return;
+    if (!ok) return;
+    this.setState({ restoredFilterPending: false });
+    if (this.state.filter.kind === 'project' && this.state.board.status === 'idle') {
+      void this.loadBoard();
+    }
+  }
+
+  retryRestoredFilter = async (): Promise<void> => {
+    if (this.state.session !== 'ready' || !this.state.restoredFilterPending) return;
+    await this.verifyRestoredFilter(this.sessionEpoch);
+  };
+
+  /**
    * Если подтверждённое чтение проектов больше не содержит выбранный проект,
    * доска переходит на «Все задачи»: сбрасываются курсоры и перечитывается
    * выдача. Ошибка чтения сюда не приводит.
@@ -1364,10 +1434,14 @@ class BoardControllerImpl implements BoardController {
     if (filter.kind !== 'project') return;
     if (this.state.projects.some((project) => project.id === filter.id)) return;
 
+    const settings: UiSettings = { ...this.state.settings, projectFilter: ALL_TASKS_FILTER };
+    this.persistSettings(settings);
     this.historyParams = null;
     this.boardParams = null;
     this.setState({
+      settings,
       filter: ALL_TASKS_FILTER,
+      restoredFilterPending: false,
       history: emptyHistory(),
       board: emptyBoard(),
       projectConflict: null,
@@ -1544,8 +1618,14 @@ class BoardControllerImpl implements BoardController {
       if (epoch !== this.sessionEpoch) return { status: 'stale' };
       this.removeProjectFromState(id);
       if (this.state.filter.kind === 'project' && this.state.filter.id === id) {
+        const settings: UiSettings = {
+          ...this.state.settings,
+          projectFilter: ALL_TASKS_FILTER,
+        };
+        this.persistSettings(settings);
         this.historyParams = null;
         this.setState(() => ({
+          settings,
           filter: ALL_TASKS_FILTER,
           history: emptyHistory(),
           board: emptyBoard(),
@@ -1629,6 +1709,11 @@ class BoardControllerImpl implements BoardController {
 
   async refresh(): Promise<void> {
     if (this.state.session !== 'ready') return;
+    if (this.state.restoredFilterPending) {
+      // Неподтверждённый фильтр: сначала список своих проектов, потом доска.
+      await this.verifyRestoredFilter(this.sessionEpoch);
+      return;
+    }
     await Promise.all([this.loadProjects(), this.loadBoard(true)]);
     if (this.state.history.expanded) await this.reloadHistory();
     this.setState({ unknownWriteTaskId: null });

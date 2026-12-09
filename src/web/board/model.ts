@@ -147,3 +147,31 @@ export function findTask(tasks: readonly Task[], taskId: string): Task | null {
 export function hiddenDoneCount(hiddenDone: number): number {
   return Number.isFinite(hiddenDone) && hiddenDone > 0 ? Math.trunc(hiddenDone) : 0;
 }
+
+/**
+ * Быстрый переход Compact View меняет только статус (AC-12):
+ * BACKLOG → «В работу», IN_PROGRESS → «Завершить», DONE → «Вернуть в работу».
+ * Остальные переходы доступны в общем редакторе.
+ */
+export interface QuickStatusAction {
+  readonly label: string;
+  readonly status: Status;
+}
+
+const QUICK_STATUS: Readonly<Record<Status, QuickStatusAction>> = {
+  BACKLOG: { label: 'В работу', status: 'IN_PROGRESS' },
+  IN_PROGRESS: { label: 'Завершить', status: 'DONE' },
+  DONE: { label: 'Вернуть в работу', status: 'BACKLOG' },
+};
+
+export function quickStatusAction(status: Status): QuickStatusAction {
+  return QUICK_STATUS[status];
+}
+
+/** Совпадения поиска по статусам: отдельно от серверных счётчиков (AC-14). */
+export function statusMatchCounts(tasks: readonly Task[]): Record<Status, number> {
+  const counts = {} as Record<Status, number>;
+  for (const status of STATUSES) counts[status] = 0;
+  for (const task of tasks) counts[task.status] += 1;
+  return counts;
+}

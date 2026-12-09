@@ -122,31 +122,58 @@ export function ProjectSelect({
   const value: ProjectFilter = state.filter;
   const current =
     value.kind === 'all' ? 'all' : value.kind === 'none' ? 'none' : value.id;
+  const activeProject =
+    value.kind === 'project'
+      ? state.projects.find((project) => project.id === value.id) ?? null
+      : null;
 
   return (
-    <div className="flex w-full items-center gap-2">
-      <label className="sr-only" htmlFor="project-filter">
-        Фильтр по проекту
-      </label>
-      <select
-        id="project-filter"
-        value={current}
-        onChange={(event) => {
-          const next = event.target.value;
-          if (next === 'all') controller.selectProject(ALL_TASKS_FILTER);
-          else if (next === 'none') controller.selectProject(NO_PROJECT_FILTER);
-          else controller.selectProject({ kind: 'project', id: next });
-        }}
-        className={`min-h-[38px] w-full min-w-0 rounded-lg border border-[var(--tb-line)] bg-[var(--tb-surface)] px-2 text-sm ${FOCUS_RING}`}
-      >
-        <option value="all">Все задачи</option>
-        {state.projects.map((project) => (
-          <option key={project.id} value={project.id}>
-            {project.name}
-          </option>
-        ))}
-        <option value="none">Без проекта</option>
-      </select>
+    <div className="flex w-full min-w-0 flex-col gap-1">
+      <div className="flex w-full min-w-0 items-center gap-2">
+        <span
+          aria-hidden="true"
+          role="presentation"
+          className={`inline-block h-3 w-3 shrink-0 rounded-full border ${
+            value.kind === 'none' ? 'bg-transparent' : ''
+          }`}
+          style={
+            activeProject
+              ? { backgroundColor: activeProject.color, borderColor: activeProject.color }
+              : { backgroundColor: 'var(--tb-muted)', borderColor: 'var(--tb-muted)' }
+          }
+        />
+        <label className="sr-only" htmlFor="project-filter">
+          Фильтр по проекту
+        </label>
+        <select
+          id="project-filter"
+          value={current}
+          onChange={(event) => {
+            const next = event.target.value;
+            if (next === 'all') controller.selectProject(ALL_TASKS_FILTER);
+            else if (next === 'none') controller.selectProject(NO_PROJECT_FILTER);
+            else controller.selectProject({ kind: 'project', id: next });
+          }}
+          className={`min-h-[38px] w-full min-w-0 rounded-lg border border-[var(--tb-line)] bg-[var(--tb-surface)] px-2 text-sm ${FOCUS_RING}`}
+        >
+          <option value="all">Все задачи</option>
+          {state.projects.map((project) => (
+            <option key={project.id} value={project.id}>
+              {project.name}
+            </option>
+          ))}
+          <option value="none">Без проекта</option>
+        </select>
+      </div>
+      {state.projectsStatus === 'error' ? (
+        <p role="alert" className="px-1 text-[11px] text-[var(--tb-danger)]">
+          {state.projectsError ?? 'Не удалось загрузить проекты'}
+        </p>
+      ) : state.projects.length === 0 && state.projectsStatus === 'ready' ? (
+        <p className="px-1 text-[11px] text-[var(--tb-muted)]">
+          Проектов пока нет — создайте в «Проекты» или из редактора задачи.
+        </p>
+      ) : null}
     </div>
   );
 }
