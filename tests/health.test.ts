@@ -32,11 +32,19 @@ describe('worker routes', () => {
   });
 
   it('/auth и /telegram не отдаются как SPA', async () => {
-    for (const path of ['/auth/telegram/start', '/telegram/webhook']) {
-      const response = await app.request(path, {}, createEnv());
-      expect(response.status).toBe(404);
-      expect(response.headers.get('content-type')).toContain('application/json');
-    }
+    // /auth/telegram/start зарегистрирован в TSK-004, но без конфигурации
+    // auth-маршрут отвечает 503, а не SPA-оболочкой.
+    const authStart = await app.request('/auth/telegram/start', {}, createEnv());
+    expect(authStart.status).toBe(503);
+    expect(authStart.headers.get('content-type')).toContain('application/json');
+
+    const unknownAuth = await app.request('/auth/unknown', {}, createEnv());
+    expect(unknownAuth.status).toBe(404);
+    expect(unknownAuth.headers.get('content-type')).toContain('application/json');
+
+    const webhook = await app.request('/telegram/webhook', {}, createEnv());
+    expect(webhook.status).toBe(404);
+    expect(webhook.headers.get('content-type')).toContain('application/json');
   });
 
   it('клиентский маршрут отдаёт index.html', async () => {

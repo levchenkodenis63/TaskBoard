@@ -1,0 +1,7 @@
+# Локальные значения для `wrangler dev`: скопировать в .dev.vars (файл в Git
+# не попадает). Реальные значения не коммитить и не публиковать.
+APP_ORIGIN=http://localhost:8787
+OIDC_ISSUER=https://oauth.telegram.org
+OIDC_CLIENT_ID=placeholder-test-client-id
+OIDC_CLIENT_SECRET=placeholder-test-client-secret
+TELEGRAM_BOT_TOKEN=placeholder-test-bot-token
