@@ -24,7 +24,11 @@ function iso(nowSeconds: number): string {
 }
 
 function isUniqueConstraint(error: unknown): boolean {
-  return error instanceof Error && error.message.includes('UNIQUE constraint failed');
+  return (
+    error instanceof Error &&
+    error.message.includes('UNIQUE constraint failed') &&
+    error.message.includes('name_key')
+  );
 }
 
 function projectRowToDto(row: {
@@ -56,12 +60,29 @@ export async function getProject(
   return row ? projectRowToDto(row) : undefined;
 }
 
-export async function createProject(
+/**
+ * Условие версии задачи для атомарного «создать проект и назначить его текущей
+ * задаче» (TSK-008): вставка проекта выполняется только пока задача владельца
+ * находится в ожидаемой версии, поэтому при stale-версии не остаётся ни
+ * проекта, ни частичного назначения.
+ */
+export interface ProjectCreationGuard {
+  readonly taskId: string;
+  readonly version: number;
+}
+
+/**
+ * Подготавливает создание проекта для составного `D1.batch()` (TSK-008).
+ * Цвет по умолчанию подбирается чтением до транзакции, сама вставка остаётся
+ * одной записью, поэтому её можно связать с назначением текущей задаче.
+ */
+export async function createProjectStatements(
   db: D1Database,
   userId: string,
   input: CreateProjectInput,
   nowSeconds: number,
-): Promise<CreateProjectResult> {
+  guard?: ProjectCreationGuard,
+): Promise<{ statements: D1PreparedStatement[]; project: Project }> {
   const nowIso = iso(nowSeconds);
   const id = crypto.randomUUID();
 
@@ -75,20 +96,59 @@ export async function createProject(
     color = DEFAULT_PROJECT_COLORS[count % DEFAULT_PROJECT_COLORS.length] ?? DEFAULT_PROJECT_COLORS[0];
   }
 
+  const statement = guard
+    ? db
+        .prepare(
+          `INSERT INTO projects (id, user_id, name, name_key, color, version, created_at, updated_at)
+           SELECT ?, ?, ?, ?, ?, 1, ?, ?
+           WHERE EXISTS (SELECT 1 FROM tasks WHERE id = ? AND user_id = ? AND version = ?)`,
+        )
+        .bind(
+          id,
+          userId,
+          input.name,
+          input.nameKey,
+          color,
+          nowIso,
+          nowIso,
+          guard.taskId,
+          userId,
+          guard.version,
+        )
+    : db
+        .prepare(
+          `INSERT INTO projects (id, user_id, name, name_key, color, version, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
+        )
+        .bind(id, userId, input.name, input.nameKey, color, nowIso, nowIso);
+
+  return {
+    statements: [statement],
+    project: { id, name: input.name, color, version: 1 },
+  };
+}
+
+/** Причина отказа по ошибке batch: конфликт имени проекта не считается прочим сбоем. */
+export function isProjectNameConflict(error: unknown): boolean {
+  return isUniqueConstraint(error);
+}
+
+export async function createProject(
+  db: D1Database,
+  userId: string,
+  input: CreateProjectInput,
+  nowSeconds: number,
+): Promise<CreateProjectResult> {
+  const prepared = await createProjectStatements(db, userId, input, nowSeconds);
+
   try {
-    await db
-      .prepare(
-        `INSERT INTO projects (id, user_id, name, name_key, color, version, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
-      )
-      .bind(id, userId, input.name, input.nameKey, color, nowIso, nowIso)
-      .run();
+    await db.batch(prepared.statements);
   } catch (error) {
     if (isUniqueConstraint(error)) return { ok: false, reason: 'name_conflict' };
     throw error;
   }
 
-  return { ok: true, project: { id, name: input.name, color, version: 1 } };
+  return { ok: true, project: prepared.project };
 }
 
 export async function updateProject(
