@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import type { Task } from '../../shared/dto';
 import { PRIORITIES, STATUSES } from '../../shared/enums';
 import type { BoardController, BoardState } from '../board/controller';
+import { NEW_TASK_KEY } from '../board/controller';
 import {
   groupTasks,
   indexProjects,
@@ -41,6 +42,8 @@ export function CompactView({ controller, state, onOpenTask, onCreateTask }: Com
   const visible = PRIORITIES.reduce((total, priority) => total + tasks[priority].length, 0);
   const matches = statusMatchCounts(state.board.tasks);
   const hidden = state.board.hiddenDone;
+  // Пока быстрый ввод сохраняется, форма остаётся открытой, а выход — закрытым.
+  const quickPending = state.pending[NEW_TASK_KEY] === true;
 
   return (
     <div className="flex min-w-0 flex-col gap-2">
@@ -132,7 +135,8 @@ export function CompactView({ controller, state, onOpenTask, onCreateTask }: Com
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                className={`${BUTTON_BASE} min-h-[44px] flex-1`}
+                className={`${BUTTON_BASE} min-h-[44px] flex-1 disabled:opacity-50`}
+                disabled={quickPending}
                 onClick={() => {
                   // Пустой ввод не подставляет пробелы; иначе текст передаётся как есть.
                   const summary = quickSummary.trim().length > 0 ? quickSummary : '';
@@ -145,7 +149,8 @@ export function CompactView({ controller, state, onOpenTask, onCreateTask }: Com
               </button>
               <button
                 type="button"
-                className={`${BUTTON_BASE} min-h-[44px]`}
+                className={`${BUTTON_BASE} min-h-[44px] disabled:opacity-50`}
+                disabled={quickPending}
                 onClick={() => {
                   setQuickOpen(false);
                   setQuickSummary('');

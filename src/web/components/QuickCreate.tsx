@@ -24,6 +24,9 @@ function resultMessage(result: { status: string; message?: string }): string | n
  * время IME composition не создают задачу; проект наследуется из фильтра.
  * Без внешнего `summary` поле ведёт себя как раньше; с ним ввод можно передать
  * в полный редактор, не создавая задачу.
+ * Пока запись в полёте (`state.pending[NEW_TASK_KEY]`), форма остаётся открытой,
+ * поле и действия недоступны, виден индикатор «Создаём…»; ошибка возвращает
+ * управление и сохраняет введённый текст.
  */
 export function QuickCreate({
   controller,
@@ -65,7 +68,7 @@ export function QuickCreate({
       : null;
 
   return (
-    <div className="min-w-[200px] flex-1">
+    <div className="min-w-[200px] flex-1" aria-busy={pending || undefined}>
       <div className="flex gap-2">
         <label className="sr-only" htmlFor="quick-create-input">
           Новая задача: Summary
@@ -73,6 +76,7 @@ export function QuickCreate({
         <input
           id="quick-create-input"
           value={value}
+          disabled={pending}
           placeholder={
             inheritedProject ? `Новая задача в «${inheritedProject.name}»` : 'Новая задача: Summary'
           }
@@ -90,7 +94,7 @@ export function QuickCreate({
             event.preventDefault();
             void submit();
           }}
-          className={`min-h-[38px] w-full min-w-0 rounded-lg border border-[var(--tb-line)] bg-[var(--tb-surface)] px-3 text-sm ${FOCUS_RING}`}
+          className={`min-h-[38px] w-full min-w-0 rounded-lg border border-[var(--tb-line)] bg-[var(--tb-surface)] px-3 text-sm disabled:opacity-50 ${FOCUS_RING}`}
         />
         <button
           type="button"
@@ -101,6 +105,12 @@ export function QuickCreate({
           Создать
         </button>
       </div>
+
+      {pending ? (
+        <p role="status" className="mt-1 flex items-center gap-1.5 text-xs text-[var(--tb-muted)]">
+          <span aria-hidden="true">⟳</span> Создаём…
+        </p>
+      ) : null}
 
       {error ? (
         <p role="alert" className="mt-1 text-xs text-[var(--tb-danger)]">
