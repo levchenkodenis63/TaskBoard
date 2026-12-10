@@ -15,12 +15,24 @@ import { registerTelegramRoutes } from './routes/telegram';
 export const WORKER_ONLY_PREFIXES = ['/api', '/auth', '/telegram'] as const;
 
 /** Префиксы статических ресурсов: отсутствующий файл — 404, не index.html. */
-export const STATIC_PREFIXES = ['/assets'] as const;
+export const STATIC_PREFIXES = ['/assets', '/icons'] as const;
+
+/**
+ * Публичные PWA-файлы (TSK-010): существуют как статика и отдаются ASSETS,
+ * а отсутствующие дают 404, а не HTML-оболочку.
+ */
+export const PWA_FILES = ['/manifest.webmanifest', '/sw.js'] as const;
 
 function hasPrefix(pathname: string, prefixes: readonly string[]): boolean {
   return prefixes.some(
     (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
   );
+}
+
+/** Отсутствующий публичный файл не должен подменяться SPA-оболочкой. */
+function isMissingStaticFile(pathname: string): boolean {
+  if (hasPrefix(pathname, STATIC_PREFIXES)) return true;
+  return PWA_FILES.some((file) => file === pathname);
 }
 
 export function createApp(overrides: Partial<AppDependencies> = {}) {
@@ -65,7 +77,7 @@ export function createApp(overrides: Partial<AppDependencies> = {}) {
     if (hasPrefix(pathname, WORKER_ONLY_PREFIXES)) {
       return c.json({ error: 'not_found' }, 404);
     }
-    if (hasPrefix(pathname, STATIC_PREFIXES)) {
+    if (isMissingStaticFile(pathname)) {
       return c.text('Not Found', 404);
     }
     const assets = c.env?.ASSETS;
