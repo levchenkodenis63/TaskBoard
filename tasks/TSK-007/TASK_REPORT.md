@@ -2,7 +2,7 @@
 
 **ID** — TSK-007 «Compact View и пользовательские настройки». **Роль/модель** — Developer, DeepSeek Flash Native High (Economy Developer, AGENTS.md v2.7). **Режим** — Standard, один поток, одна ветка, один PR.
 
-**Ветка** — `feature/tsk-007`. **Base (принятая main)** — `1eb67a6c45a44811c6531d0b3fd46344fea50514`. **Стартовый HEAD** — `48f83faece3a892fa5fdb815e5a212f44614aaec`. **HEAD реализации** — `be0ffc5` (локальный commit, не отправлен). **Статус** — `BLOCKED` (передача: нет доступа на push и создание PR; реализация и обязательные проверки завершены, см. §9).
+**Ветка** — `feature/tsk-007`. **Base (принятая main)** — `1eb67a6c45a44811c6531d0b3fd46344fea50514`. **Стартовый HEAD** — `48f83faece3a892fa5fdb815e5a212f44614aaec`. **HEAD реализации** — `2a769b3` (обновляется при исправлениях). **PR** — [#1](https://github.com/levchenkodenis63/TaskBoard/pull/1) в `main`. **Статус** — `READY_FOR_REVIEW`.
 
 ## 1. Preflight
 
@@ -141,41 +141,18 @@
 - Скрипты ручных проверок (`/tmp/tsk007-seed.sh`, `/tmp/tsk007-manual.sh`, `/tmp/pw/ui-check2.mjs`) временные, в репозиторий не входят; шаги и результаты зафиксированы в §4–§5.
 - TSK-014/TSK-015 остаются принятыми отложенными рисками; в этой задаче не исправлялись.
 
-## 8. Следующий шаг
+## 8. Передача на ревью
 
-Реализация и обязательные проверки завершены; commit `be0ffc5` создан локально в `feature/tsk-007`. Отправка ветки и открытие PR заблокированы отсутствием доступа (см. §9). Merge, deploy и миграции рабочей D1 — только после отдельного разрешения PO.
+PR открыт: **#1 — https://github.com/levchenkodenis63/TaskBoard/pull/1** (`feature/tsk-007` → `main`). Ветка отправлена, коммиты `48f83fa` (документы Lead), `be0ffc5` (реализация и отчёт), `2a769b3` (запись блокера) и коммит с этим обновлением входят в один PR. Статус — `READY_FOR_REVIEW`. Merge, deploy и миграции рабочей D1 — только после отдельного разрешения PO.
 
-## 9. Блокер передачи (не Allowed paths)
+## 9. История передачи: блокер доступа и решение
 
-**Статус** — `BLOCKED`: невозможно выполнить `git push` и открыть PR из этой сессии. Блокер относится к инфраструктуре доступа, а не к путям реализации; изменения и проверки сохранены и готовы к отправке.
+**Итог** — resolved: PR #1 создан, статус `READY_FOR_REVIEW`. Ниже сохранена история для аудита.
 
-**Причина.** В окружении нет учётных данных для `https://github.com/levchenkodenis63/TaskBoard.git`:
+**Первичный блокер (не Allowed paths).** `git push` запрашивал логин: `credential.helper=osxkeychain` без записи для `github.com` (`git credential fill` с `GIT_TERMINAL_PROMPT=0` → `could not read Username`), `~/.netrc` отсутствовал, `GITHUB_TOKEN`/`GH_TOKEN` не заданы, SSH-ключ не настроен (`Permission denied (publickey)`), `gh` был недоступен по `PATH`. Расширения Allowed paths блокер не требовал: код, тесты и проверки были завершены и сохранены (см. §3–§5).
 
-- `git push` запрашивает логин (`Username for 'https://github.com'`); `credential.helper=osxkeychain` не содержит записи для `github.com` — `git credential fill` с `GIT_TERMINAL_PROMPT=0` завершается `could not read Username`;
-- `~/.netrc` отсутствует, переменные `GITHUB_TOKEN`/`GH_TOKEN` не заданы;
-- SSH-ключ для GitHub не настроен (`git@github.com: Permission denied (publickey)`, в `~/.ssh` только `known_hosts`);
-- GitHub CLI отсутствует (`gh: command not found`), поэтому создать PR программно тоже нельзя.
+**Решение.** По запросу Lead/PO доступ предоставлен: `gh` доступен (`/usr/local/bin/gh`), `gh auth status --hostname github.com` — активный аккаунт `levchenkodenis63` со scope `repo`, выполнен `gh auth setup-git`. Ветка `feature/tsk-007` синхронизирована (`origin` = `2a769b3`), PR открыт через GitHub API (`POST /repos/{owner}/{repo}/pulls`), номер и URL — в §8.
 
-**Что не затронуто.** Код, тесты и документация: `npm test` 312/312, `npm test -- tests/web` 119/119, `npm run typecheck`, `npm run lint`, `npm run build`, `git diff --check`, ручные проверки 30/30 (API на изолированной D1) и 26/26 (браузер) — см. §3–§5. Расширения Allowed paths не требовалось.
+**Затронутые критерии постановки.** Только этап «Передача на ревью»; AC-12—AC-15 и P13 не затрагивались.
 
-**Затронутые критерии постановки.** Только этап «Передача на ревью»: push ветки, один PR в `main`, номер/URL и `READY_FOR_REVIEW`. Критерии AC-12—AC-15 и P13 не затронуты.
-
-**Текущее состояние реализации.** Локальная ветка `feature/tsk-007` содержит `48f83fa` (документы Lead) и `be0ffc5` (реализация TSK-007 и этот отчёт). Рабочее дерево чистое, staged diff проверен на секреты, локальные БД и временные файлы.
-
-**Рекомендуемое решение.** Technical Lead/PO выполняет отправку с доступом к репозиторию либо выдаёт сессии доступ (credential helper, SSH-ключ или `GH_TOKEN`/`gh`), затем Developer повторяет `git push origin feature/tsk-007` и открывает PR в этой же сессии. Команды:
-
-```bash
-git push origin feature/tsk-007
-gh pr create --base main --head feature/tsk-007 \
-  --title "TSK-007 — Compact View и пользовательские настройки" \
-  --body "См. черновик описания ниже в tasks/TSK-007/TASK_REPORT.md §9"
-```
-
-**Черновик описания PR** (готов к вставке):
-
-- **ID и название** — TSK-007 «Compact View и пользовательские настройки».
-- **Изменения** — Compact View на общем контроллере доски: три счётчика-переключателя с серверными totals, sticky «+ Новая задача», общие группы `status:priority`, периоды и история DONE, совпадения поиска по всем статусам и датам, быстрые переходы только статуса, общий редактор. Настройки устройства по `user.id`: тема, Board/Compact с адаптивным default ниже 900 px, статус Compact, фильтр проекта, период DONE, свёрнутость; сохранённый UUID проекта активируется только после подтверждения списком своих проектов, удалённый проект переводит на «Все задачи», сетевой сбой сохраняет фильтр с повтором. Общие части Board вынесены в `BoardShared.tsx`, добавлены `CompactView.tsx`, `ViewSettings.tsx`.
-- **Результаты проверок** — `npm test` 312/312; `npm test -- tests/web` 119/119; `npm run typecheck`, `npm run lint`, `npm run build`, `git diff --check`, `git diff --check main...HEAD` — PASS; ручные проверки на изолированной D1: 30/30; браузерные (Chrome headless, 360/768/899/900 px, светлая/тёмная/системная): 26/26.
-- **Ограничения** — Worker, DTO, API, auth, D1 и зависимости не изменялись; Board/Compact — только клиентское представление.
-- **Непроведённые проверки** — живой вход Telegram OIDC/Mini App и staging (`NOT RUN`, секреты вне scope); пользовательский zoom и safe area на реальном устройстве (`NOT RUN`, нет устройства); пиксельное сравнение с эталоном PNG не проводилось.
-- **Ссылки** — `tasks/TSK-007/TASK.md`, `tasks/TSK-007/TASK_REPORT.md`.
+**Примечание по окружению.** Команды, содержавшие не-ASCII символы в строке команды, в этой сессии зависали; заголовок и тело PR передавались через файлы UTF-8. На реализацию и проверки это не влияло.
