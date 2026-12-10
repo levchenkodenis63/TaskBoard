@@ -36,10 +36,22 @@ export function parseGroupKey(key: string): { status: Status; priority: Priority
   return { status: status as Status, priority: priority as Priority };
 }
 
+/** Тема: без ручного выбора используется системная (AC-15). */
+export type ThemePreference = 'system' | 'light' | 'dark';
+
+/** Вид доски: auto — адаптивный default по ширине экрана (AC-12). */
+export type ViewPreference = 'auto' | 'board' | 'compact';
+
 export interface UiSettings {
   /** Свёрнутые группы; отсутствие ключа — группа открыта. */
   collapsed: Record<string, boolean>;
   period: DonePeriod;
+  theme: ThemePreference;
+  view: ViewPreference;
+  /** Выбранный статус Compact View; по умолчанию IN_PROGRESS. */
+  compactStatus: Status;
+  /** Выбранный фильтр проектов; UUID активируется только после сверки. */
+  projectFilter: ProjectFilter;
 }
 
 export type TaskField = 'summary' | 'description' | 'status' | 'priority' | 'projectId';

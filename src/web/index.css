@@ -1,11 +1,13 @@
 @import 'tailwindcss';
 
 /*
- * Палитра TaskBoard (UI_SPEC §3): светлая и тёмная по системной теме.
- * Приоритеты различаются цветом, формой иконки и подписью, не только цветом.
+ * Палитра TaskBoard (UI_SPEC §3): светлая и тёмная. Тёмная включается системной
+ * темой или ручным выбором `data-theme='dark'` (AC-15), светлая — системной или
+ * `data-theme='light'`. Приоритеты различаются цветом, формой иконки и подписью,
+ * не только цветом.
  */
 :root {
-  color-scheme: light dark;
+  color-scheme: light;
   --tb-bg: #f5f6f8;
   --tb-surface: #ffffff;
   --tb-card: #ffffff;
@@ -26,7 +28,8 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme='light']) {
+    color-scheme: dark;
     --tb-bg: #181818;
     --tb-surface: #232323;
     --tb-card: #2c2c2c;
@@ -47,6 +50,28 @@
   }
 }
 
+/* Ручной выбор тёмной темы действует независимо от системной. */
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --tb-bg: #181818;
+  --tb-surface: #232323;
+  --tb-card: #2c2c2c;
+  --tb-inset: #141414;
+  --tb-fg: #f5f5f5;
+  --tb-muted: #b3b7bc;
+  --tb-line: #454545;
+  --tb-hover: #333333;
+  --tb-accent: #4789f8;
+  --tb-danger: #ed616a;
+  --tb-status-backlog: #9ca3af;
+  --tb-status-done: #22a957;
+  --tb-p-blocker: #ef4444;
+  --tb-p-critical: #f97362;
+  --tb-p-major: #d9a123;
+  --tb-p-normal: #4789f8;
+  --tb-p-low: #9ca3af;
+}
+
 body {
   margin: 0;
   min-height: 100vh;
@@ -59,6 +84,13 @@ body {
 :focus-visible {
   outline: 2px solid var(--tb-accent);
   outline-offset: 2px;
+}
+
+/* Compact: длинные тексты и zoom не создают горизонтального переполнения. */
+html,
+body {
+  max-width: 100%;
+  overflow-x: clip;
 }
 
 @media (prefers-reduced-motion: reduce) {

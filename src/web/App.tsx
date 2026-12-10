@@ -2,14 +2,17 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import type { Task } from '../shared/dto';
 import { createApiClient } from './api/client';
 import { createBoardController, type BoardController, type BoardState } from './board/controller';
-import type { StorageLike } from './board/settings';
+import { resolveView, type StorageLike } from './board/settings';
 import { isSearchActive } from './board/model';
 import { useBoardState } from './board/useBoard';
 import { BoardView } from './components/BoardView';
+import { CompactView } from './components/CompactView';
+import { Modal } from './components/Modal';
 import { ProjectsPanel, ProjectSelect } from './components/ProjectsPanel';
 import { QuickCreate } from './components/QuickCreate';
 import { TaskEditorDialog } from './components/TaskEditorDialog';
 import { ProjectDialog } from './components/ProjectDialog';
+import { ViewSettings } from './components/ViewSettings';
 import { BUTTON_BASE, FOCUS_RING } from './components/primitives';
 
 function browserStorage(): StorageLike | null {
@@ -18,6 +21,23 @@ function browserStorage(): StorageLike | null {
   } catch {
     return null;
   }
+}
+
+/** Ширина окна в CSS px: только для адаптивного default и подсказок. */
+function useViewportWidth(): number {
+  const [width, setWidth] = useState(() =>
+    typeof window === 'undefined' ? 1024 : window.innerWidth,
+  );
+  useEffect(() => {
+    const onResize = () => setWidth(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    window.addEventListener('orientationchange', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('orientationchange', onResize);
+    };
+  }, []);
+  return width;
 }
 
 type EditorState = { mode: 'create' } | { mode: 'edit'; task: Task } | null;
@@ -30,10 +50,18 @@ export function App() {
     [],
   );
   const state = useBoardState(controller);
+  const width = useViewportWidth();
 
   useEffect(() => {
     void controller.start();
   }, [controller]);
+
+  // Тема применяется к корню документа; без ручного выбора действует системная.
+  useEffect(() => {
+    const root = document.documentElement;
+    if (state.settings.theme === 'system') delete root.dataset.theme;
+    else root.dataset.theme = state.settings.theme;
+  }, [state.settings.theme]);
 
   useEffect(() => {
     const refresh = () => {
@@ -105,7 +133,7 @@ export function App() {
     );
   }
 
-  return <BoardScreen controller={controller} state={state} />;
+  return <BoardScreen controller={controller} state={state} width={width} />;
 }
 
 function SessionFrame({ children }: { children: ReactNode }) {
@@ -119,9 +147,19 @@ function SessionFrame({ children }: { children: ReactNode }) {
   );
 }
 
-function BoardScreen({ controller, state }: { controller: BoardController; state: BoardState }) {
+function BoardScreen({
+  controller,
+  state,
+  width,
+}: {
+  controller: BoardController;
+  state: BoardState;
+  width: number;
+}) {
   const [editor, setEditor] = useState<EditorState>(null);
   const [projectDialog, setProjectDialog] = useState<ProjectDialogState>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [projectsOpen, setProjectsOpen] = useState(false);
 
   const openTask = (task: Task) => {
     setEditor({ mode: 'edit', task });
@@ -129,17 +167,20 @@ function BoardScreen({ controller, state }: { controller: BoardController; state
     void controller.loadTask(task.id);
   };
 
+  const view = resolveView(state.settings.view, width);
   const filter = state.filter;
   const activeProject =
     filter.kind === 'project'
       ? state.projects.find((project) => project.id === filter.id) ?? null
       : null;
   const title =
-    state.filter.kind === 'all'
+    filter.kind === 'all'
       ? 'Все задачи'
-      : state.filter.kind === 'none'
+      : filter.kind === 'none'
         ? 'Без проекта'
         : activeProject?.name ?? 'Проект';
+  // Узкий экран и Compact: боковая панель скрыта, нужен компактный выбор.
+  const showProjectBar = view === 'compact' || width < 768;
 
   const dialogProject =
     projectDialog?.mode === 'edit'
@@ -153,6 +194,15 @@ function BoardScreen({ controller, state }: { controller: BoardController; state
         <div className="order-3 w-full min-w-0 sm:order-none sm:w-auto sm:flex-1">
           <SearchField controller={controller} state={state} />
         </div>
+        <button
+          type="button"
+          className={BUTTON_BASE}
+          aria-label="Настройки: тема, вид, выход"
+          onClick={() => setSettingsOpen(true)}
+        >
+          <span aria-hidden="true">⚙</span>
+          <span className="hidden sm:inline">Настройки</span>
+        </button>
         <button type="button" className={BUTTON_BASE} onClick={() => void controller.logout()}>
           Выйти
         </button>
@@ -168,7 +218,7 @@ function BoardScreen({ controller, state }: { controller: BoardController; state
           />
         </aside>
 
-        <main className="min-w-0 flex-1 p-3 sm:p-5">
+        <main className="min-w-0 flex-1 p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] sm:p-5">
           <div className="mb-3 flex flex-wrap items-start gap-2">
             <div className="min-w-0">
               <h2 className="text-xl font-bold tracking-tight">{title}</h2>
@@ -178,52 +228,142 @@ function BoardScreen({ controller, state }: { controller: BoardController; state
                   : 'Завершённые задачи — за выбранный период'}
               </p>
             </div>
-            <div className="ml-auto flex flex-wrap gap-2">
+            {view === 'board' ? (
+              <div className="ml-auto flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  className={BUTTON_BASE}
+                  onClick={() => controller.setAllGroupsCollapsed(true)}
+                >
+                  Свернуть всё
+                </button>
+                <button
+                  type="button"
+                  className={BUTTON_BASE}
+                  onClick={() => controller.setAllGroupsCollapsed(false)}
+                >
+                  Развернуть всё
+                </button>
+                <button
+                  type="button"
+                  className={BUTTON_BASE}
+                  aria-label="Обновить данные"
+                  onClick={() => void controller.refresh()}
+                >
+                  <span aria-hidden="true">⟳</span>
+                </button>
+              </div>
+            ) : (
               <button
                 type="button"
-                className={BUTTON_BASE}
-                onClick={() => controller.setAllGroupsCollapsed(true)}
-              >
-                Свернуть всё
-              </button>
-              <button
-                type="button"
-                className={BUTTON_BASE}
-                onClick={() => controller.setAllGroupsCollapsed(false)}
-              >
-                Развернуть всё
-              </button>
-              <button
-                type="button"
-                className={BUTTON_BASE}
+                className={`${BUTTON_BASE} ml-auto`}
                 aria-label="Обновить данные"
                 onClick={() => void controller.refresh()}
               >
                 <span aria-hidden="true">⟳</span>
               </button>
+            )}
+          </div>
+
+          {showProjectBar ? (
+            <div className="mb-3 flex items-end gap-2">
+              <ProjectSelect controller={controller} state={state} />
+              <button
+                type="button"
+                className={`${BUTTON_BASE} min-h-[38px] shrink-0`}
+                onClick={() => setProjectsOpen(true)}
+              >
+                Проекты
+              </button>
             </div>
-          </div>
+          ) : null}
 
-          <div className="mb-3 md:hidden">
-            <ProjectSelect controller={controller} state={state} />
-          </div>
-
-          <div className="mb-3 flex flex-wrap items-start gap-2">
-            <QuickCreate controller={controller} state={state} onOpenTask={openTask} />
-            <button
-              type="button"
-              className={BUTTON_BASE}
-              onClick={() => setEditor({ mode: 'create' })}
+          {state.restoredFilterPending ? (
+            <div
+              role="status"
+              className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-[var(--tb-line)] bg-[var(--tb-surface)] px-3 py-2 text-xs"
             >
-              <span aria-hidden="true">＋</span> Задача
-            </button>
-          </div>
+              <span>
+                {state.projectsStatus === 'error'
+                  ? 'Не удалось проверить сохранённый проект. Фильтр сохранён на устройстве.'
+                  : 'Проверяем сохранённый фильтр проекта…'}
+              </span>
+              {state.projectsStatus === 'error' ? (
+                <>
+                  <span role="alert" className="text-[var(--tb-danger)]">
+                    {state.projectsError ?? 'Список проектов недоступен'}
+                  </span>
+                  <button
+                    type="button"
+                    className={`${BUTTON_BASE} min-h-[28px] px-2`}
+                    onClick={() => void controller.retryRestoredFilter()}
+                  >
+                    Повторить
+                  </button>
+                </>
+              ) : null}
+            </div>
+          ) : null}
 
-          <BoardView controller={controller} state={state} onOpenTask={openTask} />
+          {state.restoredFilterPending ? null : view === 'board' ? (
+            <>
+              <div className="mb-3 flex flex-wrap items-start gap-2">
+                <QuickCreate controller={controller} state={state} onOpenTask={openTask} />
+                <button
+                  type="button"
+                  className={`${BUTTON_BASE} min-h-[38px]`}
+                  onClick={() => setEditor({ mode: 'create' })}
+                >
+                  <span aria-hidden="true">＋</span> Задача
+                </button>
+              </div>
+              <BoardView controller={controller} state={state} onOpenTask={openTask} />
+            </>
+          ) : (
+            <CompactView
+              controller={controller}
+              state={state}
+              onOpenTask={openTask}
+              onCreateTask={() => setEditor({ mode: 'create' })}
+            />
+          )}
         </main>
       </div>
 
       <Notices controller={controller} state={state} />
+
+      {settingsOpen ? (
+        <ViewSettings
+          controller={controller}
+          state={state}
+          width={width}
+          onClose={() => setSettingsOpen(false)}
+        />
+      ) : null}
+
+      {projectsOpen ? (
+        <Modal title="Проекты" onClose={() => setProjectsOpen(false)}>
+          <ProjectsPanel
+            controller={controller}
+            state={state}
+            onCreateProject={() => {
+              setProjectsOpen(false);
+              setProjectDialog({ mode: 'create' });
+            }}
+            onEditProject={(project) => {
+              setProjectsOpen(false);
+              setProjectDialog({ mode: 'edit', id: project.id });
+            }}
+          />
+          <button
+            type="button"
+            className={`${BUTTON_BASE} mt-3 min-h-[44px] w-full`}
+            onClick={() => setProjectsOpen(false)}
+          >
+            Готово
+          </button>
+        </Modal>
+      ) : null}
 
       {editor ? (
         <TaskEditorDialog
@@ -298,7 +438,7 @@ function Notices({ controller, state }: { controller: BoardController; state: Bo
     <div
       role="status"
       aria-live="polite"
-      className="fixed bottom-4 left-1/2 z-40 flex w-[min(92vw,440px)] -translate-x-1/2 flex-col gap-2"
+      className="fixed bottom-[calc(1rem+env(safe-area-inset-bottom))] left-1/2 z-40 flex w-[min(92vw,440px)] -translate-x-1/2 flex-col gap-2"
     >
       {state.notices.map((notice) => (
         <div

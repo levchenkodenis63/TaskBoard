@@ -55,7 +55,7 @@ describe('сворачивание групп', () => {
   });
 
   it('при поиске группы с совпадениями временно раскрыты, настройка не меняется', () => {
-    const settings = { collapsed: { 'BACKLOG:MAJOR': true }, period: '7d' as const };
+    const settings = { ...defaultUiSettings(), collapsed: { 'BACKLOG:MAJOR': true } };
     expect(
       isGroupOpen(settings, 'BACKLOG', 'MAJOR', { searchActive: true, matches: 2 }),
     ).toBe(true);
@@ -67,8 +67,11 @@ describe('сворачивание групп', () => {
 
   it('настройки свёрнутости по пользователю не пересекаются', () => {
     const storage = createMemoryStorage();
-    saveUiSettings(storage, 'user-a', { collapsed: { 'BACKLOG:LOW': true }, period: '7d' });
-    saveUiSettings(storage, 'user-b', { collapsed: {}, period: 'all' });
+    saveUiSettings(storage, 'user-a', {
+      ...defaultUiSettings(),
+      collapsed: { 'BACKLOG:LOW': true },
+    });
+    saveUiSettings(storage, 'user-b', { ...defaultUiSettings(), period: 'all' });
     expect(loadUiSettings(storage, 'user-a').collapsed).toEqual({ 'BACKLOG:LOW': true });
     expect(loadUiSettings(storage, 'user-b').collapsed).toEqual({});
   });
