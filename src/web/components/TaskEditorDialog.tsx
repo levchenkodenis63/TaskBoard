@@ -22,6 +22,8 @@ export interface TaskEditorDialogProps {
   controller: BoardController;
   state: BoardState;
   initialProjectId?: string | null;
+  /** Summary из быстрого ввода: подставляется в новую задачу как есть. */
+  initialSummary?: string;
   onClose: () => void;
 }
 
@@ -42,6 +44,7 @@ export function TaskEditorDialog({
   controller,
   state,
   initialProjectId,
+  initialSummary,
   onClose,
 }: TaskEditorDialogProps) {
   const [draft, setDraft] = useState<TaskDraft>(() => {
@@ -51,7 +54,8 @@ export function TaskEditorDialog({
       const fresh = findTask(state.board.tasks, task.id) ?? state.fetchedTasks[task.id];
       return draftFromTask(fresh ?? task);
     }
-    return emptyTaskDraft(initialProjectId ?? null);
+    const empty = emptyTaskDraft(initialProjectId ?? null);
+    return initialSummary ? { ...empty, summary: initialSummary } : empty;
   });
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
