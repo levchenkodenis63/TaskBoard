@@ -72,7 +72,20 @@ export const PERIOD_LABELS: Readonly<Record<Period, string>> = {
 const MAX_LIST_SUMMARY = 80;
 const MAX_CARD_SUMMARY = 300;
 const MAX_CARD_DESCRIPTION = 300;
-const MAX_PROJECT_BUTTONS = 10;
+/** Сколько личных проектов показывается на одной странице меню выбора. */
+export const PROJECT_PAGE_SIZE = 10;
+
+/** Подпись меню проектов: страница и общее число доступных проектов. */
+export function targetProjectMenuText(total: number, offset: number): string {
+  if (total === 0) {
+    return `${TEXTS.projectChooser}\nПроектов пока нет — создайте первый или оставьте задачу без проекта.`;
+  }
+  const page = Math.floor(offset / PROJECT_PAGE_SIZE) + 1;
+  const pages = Math.ceil(total / PROJECT_PAGE_SIZE);
+  return pages > 1
+    ? `${TEXTS.projectChooser}\nПроекты ${offset + 1}–${Math.min(offset + PROJECT_PAGE_SIZE, total)} из ${total} · страница ${page}/${pages}`
+    : TEXTS.projectChooser;
+}
 
 /** Обрезка по code points: предел sendMessage — 4096 символов. */
 export function clampText(value: string, limit: number = MAX_MESSAGE_TEXT_LENGTH): string {
@@ -221,7 +234,7 @@ export function editMenuKeyboard(task: Task): InlineKeyboardMarkup {
       [
         {
           text: 'Проект',
-          callback_data: encodeCallback({ kind: 'projectMenu', taskId: task.id }),
+          callback_data: encodeCallback({ kind: 'projectMenu', taskId: task.id, offset: 0 }),
         },
       ],
       [{ text: 'Назад', callback_data: encodeCallback({ kind: 'card', taskId: task.id }) }],
@@ -229,24 +242,62 @@ export function editMenuKeyboard(task: Task): InlineKeyboardMarkup {
   };
 }
 
+/**
+ * Меню проектов для конкретной задачи и её ожидаемой версии: каждая кнопка
+ * несёт задачу, проект и версию, поэтому кнопка из старого меню не изменит
+ * другую задачу. Доступны все личные проекты — страницами по 10.
+ */
 export function projectMenuKeyboard(
   projects: readonly Project[],
   taskId: string,
+  version: number,
+  offset: number,
 ): InlineKeyboardMarkup {
   const rows: Array<Array<{ text: string; callback_data: string }>> = [];
-  for (const project of projects.slice(0, MAX_PROJECT_BUTTONS)) {
+  for (const project of projects.slice(offset, offset + PROJECT_PAGE_SIZE)) {
     rows.push([
       {
         text: clampText(project.name, 48),
-        callback_data: encodeCallback({ kind: 'assign', projectId: project.id }),
+        callback_data: encodeCallback({
+          kind: 'assign',
+          taskId,
+          projectId: project.id,
+          version,
+        }),
       },
     ]);
   }
   rows.push([
-    { text: 'Без проекта', callback_data: encodeCallback({ kind: 'clearProject' }) },
-    { text: 'Новый проект', callback_data: encodeCallback({ kind: 'newProject' }) },
+    { text: 'Без проекта', callback_data: encodeCallback({ kind: 'clearProject', taskId, version }) },
+    { text: 'Новый проект', callback_data: encodeCallback({ kind: 'newProject', taskId, version }) },
   ]);
-  rows.push([{ text: 'Назад', callback_data: encodeCallback({ kind: 'card', taskId }) }]);
+
+  const navigation: Array<{ text: string; callback_data: string }> = [];
+  if (offset > 0) {
+    navigation.push({
+      text: 'Назад',
+      callback_data: encodeCallback({
+        kind: 'projectMenu',
+        taskId,
+        offset: Math.max(0, offset - PROJECT_PAGE_SIZE),
+      }),
+    });
+  }
+  if (offset + PROJECT_PAGE_SIZE < projects.length) {
+    navigation.push({
+      text: 'Дальше',
+      callback_data: encodeCallback({
+        kind: 'projectMenu',
+        taskId,
+        offset: offset + PROJECT_PAGE_SIZE,
+      }),
+    });
+  }
+  if (navigation.length > 0) rows.push(navigation);
+
+  rows.push([
+    { text: 'К задаче', callback_data: encodeCallback({ kind: 'card', taskId }) },
+  ]);
   return { inline_keyboard: rows };
 }
 

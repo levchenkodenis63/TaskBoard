@@ -2,8 +2,14 @@ import { describe, expect, it } from 'vitest';
 import type { Task } from '../../src/shared/dto';
 // tsconfig.tests.json не включает jsx (файл вне Allowed paths TSK-008):
 // чистые помощники ссылки импортируются напрямую, JSX не исполняется.
-// @ts-expect-error -- App.tsx типизируется в tsconfig.web.json
-import { deepLinkLoginPath, parseTaskDeepLink } from '../../src/web/App';
+import {
+  canApplyDeepLinkTask,
+  deepLinkEditorTask,
+  deepLinkLoginPath,
+  parseTaskDeepLink,
+  type DeepLinkRequest,
+  // @ts-expect-error -- App.tsx типизируется в tsconfig.web.json
+} from '../../src/web/App';
 
 /**
  * BOT-06 · P07, API.md §4: согласованная Web-ссылка «Открыть задачу».
@@ -66,6 +72,80 @@ describe('deepLinkLoginPath', () => {
     expect(href).not.toContain('token');
     expect(href).not.toContain('https://');
     expect(href).not.toContain('@');
+  });
+});
+
+const REQUEST: DeepLinkRequest = { taskId: TASK_ID, userId: 'user-a', epoch: 3 };
+
+/**
+ * Регрессия TSK-008 цикл 2: поздний ответ не открывает карточку. Редактор
+ * получает задачу только из успешной загрузки, а ответ применяется лишь к той
+ * же сессии, тому же пользователю и той же попытке.
+ */
+describe('canApplyDeepLinkTask', () => {
+  it('применяет ответ той же сессии и пользователя', () => {
+    expect(canApplyDeepLinkTask(REQUEST, { session: 'ready', userId: 'user-a' }, 3)).toBe(true);
+  });
+
+  it('отклоняет ответ после logout, 401 и незавершённой сессии', () => {
+    const cases: Array<{ session: 'loading' | 'anonymous' | 'expired' | 'error'; label: string }> = [
+      { session: 'anonymous', label: 'logout' },
+      { session: 'expired', label: '401' },
+      { session: 'loading', label: 'загрузка' },
+      { session: 'error', label: 'ошибка' },
+    ];
+    for (const item of cases) {
+      expect(
+        canApplyDeepLinkTask(REQUEST, { session: item.session, userId: 'user-a' }, 3),
+        item.label,
+      ).toBe(false);
+    }
+  });
+
+  it('отклоняет ответ после смены пользователя', () => {
+    expect(canApplyDeepLinkTask(REQUEST, { session: 'ready', userId: 'user-b' }, 3)).toBe(false);
+    expect(canApplyDeepLinkTask(REQUEST, { session: 'ready', userId: null }, 3)).toBe(false);
+    expect(
+      canApplyDeepLinkTask(
+        { ...REQUEST, userId: null },
+        { session: 'ready', userId: null },
+        3,
+      ),
+    ).toBe(false);
+  });
+
+  it('отклоняет ответ заменённого запроса (другая попытка)', () => {
+    expect(canApplyDeepLinkTask(REQUEST, { session: 'ready', userId: 'user-a' }, 4)).toBe(false);
+    expect(canApplyDeepLinkTask(REQUEST, { session: 'ready', userId: 'user-a' }, 2)).toBe(false);
+  });
+});
+
+describe('deepLinkEditorTask', () => {
+  const task: Task = {
+    id: TASK_ID,
+    key: 'TSK-001',
+    summary: 'Синтетическая задача',
+    description: '',
+    status: 'BACKLOG',
+    priority: 'NORMAL',
+    projectId: null,
+    completedAt: null,
+    version: 1,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  };
+
+  it('открывает редактор только после успешной загрузки', () => {
+    expect(deepLinkEditorTask({ status: 'ready', task })).toBe(task);
+  });
+
+  it('не открывает редактор при загрузке, недоступности и закрытой ссылке', () => {
+    for (const status of ['none', 'idle', 'loading', 'unavailable'] as const) {
+      expect(deepLinkEditorTask({ status, task: null }), status).toBeNull();
+    }
+    // Даже с сохранённым объектом задачи редактор не открывается вне ready.
+    expect(deepLinkEditorTask({ status: 'loading', task })).toBeNull();
+    expect(deepLinkEditorTask({ status: 'unavailable', task })).toBeNull();
   });
 });
 

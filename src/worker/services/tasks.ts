@@ -949,7 +949,8 @@ export interface StatusPage {
 }
 
 export const STATUS_PAGE_DEFAULT_LIMIT = 10;
-export const STATUS_PAGE_MAX_OFFSET = 1000;
+/** Верхняя граница смещения: страницы читаются одним LIMIT/OFFSET. */
+export const STATUS_PAGE_MAX_OFFSET = 100_000;
 
 const STATUS_PAGE_ORDER = `${PRIORITY_RANK_SQL} ASC, ${SORT_NORM_SQL} DESC, t.task_no DESC`;
 

@@ -70,11 +70,49 @@ export function deepLinkLoginPath(taskId: string): string {
 /** Метка однократного авто-перехода, чтобы прямой вход не зацикливался. */
 const DEEP_LINK_REDIRECT_KEY = 'taskboard:deep-link-redirect';
 
-type DeepLinkStatus = 'none' | 'idle' | 'loading' | 'ready' | 'unavailable';
+export type DeepLinkStatus = 'none' | 'idle' | 'loading' | 'ready' | 'unavailable';
 
-interface DeepLinkState {
-  status: DeepLinkStatus;
-  task: Task | null;
+export interface DeepLinkState {
+  readonly status: DeepLinkStatus;
+  readonly task: Task | null;
+}
+
+export type SessionStatusLike = 'loading' | 'anonymous' | 'expired' | 'ready' | 'error';
+
+export interface DeepLinkRequest {
+  readonly taskId: string;
+  readonly userId: string | null;
+  /** Номер попытки: смена сессии или новая загрузка делают ответ устаревшим. */
+  readonly epoch: number;
+}
+
+export interface DeepLinkContext {
+  readonly session: SessionStatusLike;
+  readonly userId: string | null;
+}
+
+/**
+ * Можно ли применить прочитанную задачу к экрану (TSK-008, BOT-06).
+ * Поздний ответ не открывает карточку, если сессия уже не готова (logout, 401,
+ * истёкшая сессия), сменился пользователь или запрос заменён новым.
+ */
+export function canApplyDeepLinkTask(
+  request: DeepLinkRequest,
+  context: DeepLinkContext,
+  currentEpoch: number,
+): boolean {
+  if (request.epoch !== currentEpoch) return false;
+  if (context.session !== 'ready') return false;
+  if (context.userId === null || context.userId !== request.userId) return false;
+  return true;
+}
+
+/**
+ * Задача для штатного редактора: только успешно загруженная карточка.
+ * Загрузка, недоступность и закрытая ссылка редактор не открывают.
+ */
+export function deepLinkEditorTask(state: DeepLinkState): Task | null {
+  return state.status === 'ready' ? state.task : null;
 }
 
 function readRedirectFlag(taskId: string | null): boolean {
@@ -112,6 +150,9 @@ export function App() {
   );
   const redirectAttempted = useRef(false);
   const wasReady = useRef(false);
+  const deepLinkEpoch = useRef(0);
+  const deepLinkRequest = useRef<DeepLinkRequest | null>(null);
+  const [deepLinkRetry, setDeepLinkRetry] = useState(0);
   if (state.session === 'ready') wasReady.current = true;
   const sessionRef = useRef({ session: state.session, userId: state.userId });
   sessionRef.current = { session: state.session, userId: state.userId };
@@ -153,34 +194,49 @@ export function App() {
     window.location.assign(deepLinkLoginPath(deepLinkTaskId));
   }, [deepLinkTaskId, state.session]);
 
-  // Чтение задачи выполняется только на готовой сессии и ровно один раз на
-  // переход; поздний ответ после выхода не открывает редактор.
+  // Чтение задачи: одна попытка на пару «ссылка + пользователь». Ответ
+  // применяется только к той же сессии, тому же пользователю и той же попытке,
+  // поэтому поздний ответ после logout/401/смены пользователя карточку не
+  // открывает, а неудачная загрузка не зацикливается.
   useEffect(() => {
-    if (!deepLinkTaskId || state.session !== 'ready' || deepLink.status !== 'idle') return;
-    let cancelled = false;
-    const epochUserId = state.userId;
-    setDeepLink({ status: 'loading', task: null });
-    void controller.loadTask(deepLinkTaskId).then((task) => {
-      if (cancelled) return;
-      const current = sessionRef.current;
-      if (current.session !== 'ready' || current.userId !== epochUserId) return;
-      setDeepLink({ status: task ? 'ready' : 'unavailable', task: task ?? null });
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [controller, deepLink.status, deepLinkTaskId, state.session, state.userId]);
+    if (!deepLinkTaskId) return;
 
-  // Выход, 401 или смена пользователя закрывают приватное состояние ссылки.
-  useEffect(() => {
-    if (state.session === 'ready') return;
-    setDeepLink((current) =>
-      current.status === 'none' || current.status === 'idle' ? current : { status: 'idle', task: null },
-    );
-  }, [state.session, state.userId]);
+    if (state.session !== 'ready' || state.userId === null) {
+      deepLinkEpoch.current += 1;
+      deepLinkRequest.current = null;
+      setDeepLink((current) =>
+        current.status === 'idle' || current.status === 'none'
+          ? current
+          : { status: 'idle', task: null },
+      );
+      return;
+    }
+
+    const active = deepLinkRequest.current;
+    if (active && active.userId === state.userId && active.taskId === deepLinkTaskId) {
+      return;
+    }
+
+    deepLinkEpoch.current += 1;
+    const request: DeepLinkRequest = {
+      taskId: deepLinkTaskId,
+      userId: state.userId,
+      epoch: deepLinkEpoch.current,
+    };
+    deepLinkRequest.current = request;
+    setDeepLink({ status: 'loading', task: null });
+
+    void controller.loadTask(deepLinkTaskId).then((task) => {
+      if (deepLinkRequest.current !== request) return;
+      if (!canApplyDeepLinkTask(request, sessionRef.current, deepLinkEpoch.current)) return;
+      setDeepLink(task ? { status: 'ready', task } : { status: 'unavailable', task: null });
+    });
+  }, [controller, deepLinkRetry, deepLinkTaskId, state.session, state.userId]);
 
   const retryDeepLink = useCallback(() => {
+    deepLinkRequest.current = null;
     setDeepLink({ status: 'idle', task: null });
+    setDeepLinkRetry((attempt) => attempt + 1);
   }, []);
 
   if (state.session === 'loading') {
@@ -287,14 +343,16 @@ function BoardScreen({
   const [projectsOpen, setProjectsOpen] = useState(false);
   const openedDeepLink = useRef<string | null>(null);
 
-  // Своя задача из ссылки открывается в штатном редакторе один раз; чужой или
-  // отсутствующий UUID нейтрально сообщает о недоступности без редактора.
+  // Своя задача из ссылки открывается в штатном редакторе ровно один раз и
+  // только после успешной загрузки; чужой, отсутствующий UUID и сбой сети
+  // нейтрально сообщают о недоступности без редактора.
+  const deepLinkTask = deepLinkEditorTask(deepLink);
   useEffect(() => {
-    if (deepLink.status !== 'ready' || !deepLink.task) return;
-    if (openedDeepLink.current === deepLink.task.id) return;
-    openedDeepLink.current = deepLink.task.id;
-    setEditor({ mode: 'edit', task: deepLink.task });
-  }, [deepLink]);
+    if (!deepLinkTask) return;
+    if (openedDeepLink.current === deepLinkTask.id) return;
+    openedDeepLink.current = deepLinkTask.id;
+    setEditor({ mode: 'edit', task: deepLinkTask });
+  }, [deepLinkTask]);
 
   const openTask = (task: Task) => {
     setEditor({ mode: 'edit', task });

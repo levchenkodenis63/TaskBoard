@@ -64,11 +64,20 @@ async function click(bot: BotHarness, telegramId: number, data: string): Promise
   expect(response.status).toBe(200);
 }
 
-function buttons(bot: BotHarness): string[] {
+interface KeyboardButton {
+  readonly text: string;
+  readonly callback_data?: string;
+}
+
+function keyboard(bot: BotHarness): KeyboardButton[] {
   const markup = bot.lastSent()?.markup as
-    | { inline_keyboard?: Array<Array<{ callback_data?: string }>> }
+    | { inline_keyboard?: KeyboardButton[][] }
     | undefined;
-  return (markup?.inline_keyboard?.flat() ?? [])
+  return markup?.inline_keyboard?.flat() ?? [];
+}
+
+function buttons(bot: BotHarness): string[] {
+  return keyboard(bot)
     .map((button) => button.callback_data)
     .filter((value): value is string => typeof value === 'string');
 }
@@ -176,5 +185,55 @@ describe('BOT-03 — история DONE по периодам', () => {
     await click(bot, id, 'l:D7');
     const text = bot.lastSent()?.text ?? '';
     expect(text.indexOf('Позже')).toBeLessThan(text.indexOf('Раньше'));
+  });
+});
+
+/**
+ * Регрессия пагинации (TSK-008, цикл 2): при стабильном списке «Дальше» должна
+ * доводить до конца без повторов и пропусков на объёме больше прежнего предела
+ * смещения (1025 записей, 103 страницы по 10).
+ */
+describe('BOT-03 — пагинация большого списка', () => {
+  it('1025 задач просматриваются до конца без повторов и пропусков', async () => {
+    const bot = harness();
+    const user = bot.addUser({ id: 'user-a', telegramId: '500005000' });
+    const id = Number(user.telegramId);
+    const total = 1025;
+
+    bot.sql(
+      `WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < ?)
+       INSERT INTO tasks (id, user_id, task_no, summary, description, status, priority, version,
+                          created_at, updated_at)
+       SELECT 'bulk-' || n, ?, n, 'Bulk task ' || n, '', 'BACKLOG', 'NORMAL', 1,
+              '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
+       FROM seq`,
+      total,
+      user.id,
+    );
+    bot.sql('UPDATE users SET next_task_no = ? WHERE id = ?', total + 1, user.id);
+
+    await click(bot, id, 'l:B7');
+    const keys: string[] = [];
+    let pages = 0;
+
+    for (;;) {
+      const text = bot.lastSent()?.text ?? '';
+      keys.push(...[...text.matchAll(/TSK-\d{3,}/g)].map((match) => match[0]));
+      const next = keyboard(bot).find((button) => button.text === 'Дальше')?.callback_data;
+      if (!next) break;
+      pages += 1;
+      expect(pages).toBeLessThanOrEqual(Math.ceil(total / 10) + 1);
+      await click(bot, id, next);
+    }
+
+    expect(keys).toHaveLength(total);
+    expect(new Set(keys).size).toBe(total);
+    expect(keys[0]).toBe('TSK-1025');
+    expect(keys.at(-1)).toBe('TSK-001');
+    for (const button of keyboard(bot)) {
+      if (button.callback_data) {
+        expect(new TextEncoder().encode(button.callback_data).byteLength).toBeLessThanOrEqual(64);
+      }
+    }
   });
 });

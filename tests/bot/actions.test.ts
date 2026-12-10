@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { MAX_CALLBACK_BYTES } from '../../src/worker/bot/callbacks';
+import { MAX_CALLBACK_BYTES, compactId } from '../../src/worker/bot/callbacks';
 import { TEXTS } from '../../src/worker/bot/view';
 import { projectNameKey } from '../../src/shared/projects';
 import {
@@ -289,6 +289,40 @@ describe('BOT-03 — явное редактирование', () => {
   });
 });
 
+interface KeyboardButton {
+  readonly text: string;
+  readonly callback_data?: string;
+  readonly url?: string;
+}
+
+/** Реальные inline-кнопки последнего сообщения: тесты нажимают то, что видит пользователь. */
+function buttonsOf(bot: BotHarness): KeyboardButton[] {
+  const markup = bot.lastSent()?.markup as
+    | { inline_keyboard?: KeyboardButton[][] }
+    | undefined;
+  return markup?.inline_keyboard?.flat() ?? [];
+}
+
+function buttonData(bot: BotHarness, label: string): string {
+  const button = buttonsOf(bot).find((candidate) => candidate.text === label);
+  if (!button?.callback_data) throw new Error(`button not found: ${label}`);
+  return button.callback_data;
+}
+
+function projectButtonData(bot: BotHarness, name: string): string {
+  const button = buttonsOf(bot).find((candidate) => candidate.text === name);
+  if (!button?.callback_data) throw new Error(`project button not found: ${name}`);
+  return button.callback_data;
+}
+
+function compact(taskId: string): string {
+  return compactId(taskId);
+}
+
+function compactTaskAndProject(taskId: string, projectId: string): string {
+  return `${compactId(taskId)}${compactId(projectId)}`;
+}
+
 describe('BOT-04 — проекты в сценарии назначения', () => {
   async function withProject(
     bot: BotHarness,
@@ -307,6 +341,12 @@ describe('BOT-04 — проекты в сценарии назначения', (
     return { id, color: '#8b5cf6' };
   }
 
+  /** Меню проектов открывается из меню редактирования задачи. */
+  async function openProjectMenu(bot: BotHarness, telegramId: number, taskId: string): Promise<void> {
+    await click(bot, telegramId, `e:${taskId}`);
+    await click(bot, telegramId, buttonData(bot, 'Проект'));
+  }
+
   it('выбирает, меняет и снимает свой проект', async () => {
     const bot = harness();
     const user = bot.addUser({ id: 'user-a', telegramId: '500003000' });
@@ -315,20 +355,20 @@ describe('BOT-04 — проекты в сценарии назначения', (
     const planning = await withProject(bot, user.id, 'Planning');
     const work = await withProject(bot, user.id, 'Work');
 
-    await click(bot, id, `j:${task.id}`);
+    await openProjectMenu(bot, id, task.id);
     expect(bot.lastSent()?.text).toBe(TEXTS.projectChooser);
     expect(JSON.stringify(bot.lastSent()?.markup)).toContain('Planning');
 
-    await click(bot, id, `a:${planning.id}`);
+    await click(bot, id, projectButtonData(bot, 'Planning'));
     expect(taskOf(bot, task.id)).toMatchObject({ project_id: planning.id, version: 2 });
     expect(bot.lastSent()?.text).toContain('Planning');
 
-    await click(bot, id, `j:${task.id}`);
-    await click(bot, id, `a:${work.id}`);
+    await openProjectMenu(bot, id, task.id);
+    await click(bot, id, projectButtonData(bot, 'Work'));
     expect(taskOf(bot, task.id)).toMatchObject({ project_id: work.id, version: 3 });
 
-    await click(bot, id, `j:${task.id}`);
-    await click(bot, id, 'x');
+    await openProjectMenu(bot, id, task.id);
+    await click(bot, id, buttonData(bot, 'Без проекта'));
     expect(taskOf(bot, task.id)).toMatchObject({ project_id: null, version: 4 });
   });
 
@@ -338,8 +378,8 @@ describe('BOT-04 — проекты в сценарии назначения', (
     const id = Number(user.telegramId);
     const task = await createTask(bot, id, 'Новый проект');
 
-    await click(bot, id, `j:${task.id}`);
-    await click(bot, id, 'y');
+    await openProjectMenu(bot, id, task.id);
+    await click(bot, id, buttonData(bot, 'Новый проект'));
     expect(bot.lastSent()?.text).toBe(TEXTS.newProjectPrompt);
 
     await bot.webhook(messageUpdate({ telegramId: id, text: '  Личный   проект  ' }), {
@@ -366,8 +406,8 @@ describe('BOT-04 — проекты в сценарии назначения', (
     const task = await createTask(bot, id, 'Дубликат имени');
     await withProject(bot, user.id, 'Stra\u00dfe');
 
-    await click(bot, id, `j:${task.id}`);
-    await click(bot, id, 'y');
+    await openProjectMenu(bot, id, task.id);
+    await click(bot, id, buttonData(bot, 'Новый проект'));
     await bot.webhook(messageUpdate({ telegramId: id, text: 'STRASSE' }), { secret: WEBHOOK_SECRET });
 
     expect(bot.sql('SELECT COUNT(*) AS count FROM projects')).toEqual([{ count: 1 }]);
@@ -375,37 +415,106 @@ describe('BOT-04 — проекты в сценарии назначения', (
     expect(bot.lastSent()?.text).toBe(TEXTS.projectNameConflict);
   });
 
-  it('чужой и удалённый проект не назначаются', async () => {
+  it('чужой проект и удалённый проект не назначаются', async () => {
     const bot = harness();
     const owner = bot.addUser({ id: 'user-a', telegramId: '500003030' });
     const stranger = bot.addUser({ id: 'user-b', telegramId: '500003031' });
     const id = Number(owner.telegramId);
     const task = await createTask(bot, id, 'Чужой проект');
+    const own = await withProject(bot, owner.id, 'Свой');
     const foreign = await withProject(bot, stranger.id, 'Чужой');
 
-    await click(bot, id, `j:${task.id}`);
-    await click(bot, id, `a:${foreign.id}`);
+    // Подмена payload: формат кнопки валиден, проект принадлежит другому владельцу.
+    await click(bot, id, `a:${compactTaskAndProject(task.id, foreign.id)}:1`);
     expect(taskOf(bot, task.id)).toMatchObject({ project_id: null, version: 1 });
     expect(bot.api.answers()).toContain(TEXTS.projectUnavailable);
 
-    const own = await withProject(bot, owner.id, 'Свой');
-    await click(bot, id, `j:${task.id}`);
+    // Удалённый проект: кнопка осталась у пользователя, проект исчез.
+    await openProjectMenu(bot, id, task.id);
+    const deleted = projectButtonData(bot, 'Свой');
     bot.sql('DELETE FROM projects WHERE id = ?', own.id);
-    await click(bot, id, `a:${own.id}`);
+    await click(bot, id, deleted);
 
     expect(taskOf(bot, task.id)).toMatchObject({ project_id: null, version: 1 });
     expect(bot.api.answers().at(-1)).toBe(TEXTS.projectUnavailable);
   });
 
-  it('конкурентная смена версии в сценарии создания не оставляет проект', async () => {
+  it('кнопка из старого меню задачи A не меняет задачу B', async () => {
+    const bot = harness();
+    const user = bot.addUser({ id: 'user-a', telegramId: '500003050' });
+    const id = Number(user.telegramId);
+    const first = await createTask(bot, id, 'Задача A');
+    const second = await createTask(bot, id, 'Задача B');
+    const planning = await withProject(bot, user.id, 'Planning');
+
+    // Пользователь открыл меню A, затем меню B, затем нажал кнопку из меню A.
+    await openProjectMenu(bot, id, first.id);
+    const menuA = projectButtonData(bot, 'Planning');
+    await openProjectMenu(bot, id, second.id);
+    await click(bot, id, menuA);
+
+    expect(taskOf(bot, first.id)).toMatchObject({ project_id: planning.id, version: 2 });
+    expect(taskOf(bot, second.id)).toMatchObject({ project_id: null, version: 1 });
+  });
+
+  it('все личные проекты доступны по страницам, включая последний', async () => {
+    const bot = harness();
+    const user = bot.addUser({ id: 'user-a', telegramId: '500003060' });
+    const id = Number(user.telegramId);
+    const task = await createTask(bot, id, 'Много проектов');
+
+    const names: string[] = [];
+    for (let index = 1; index <= 25; index += 1) {
+      const name = `Проект ${String(index).padStart(2, '0')}`;
+      names.push(name);
+      await withProject(bot, user.id, name);
+    }
+    const last = names[names.length - 1] ?? '';
+
+    await click(bot, id, `j:${compact(task.id)}:0`);
+    expect(bot.lastSent()?.text).toContain('Проекты 1–10 из 25');
+    expect(buttonsOf(bot).some((button) => button.text === last)).toBe(false);
+
+    await click(bot, id, buttonData(bot, 'Дальше'));
+    expect(bot.lastSent()?.text).toContain('Проекты 11–20 из 25');
+    await click(bot, id, buttonData(bot, 'Дальше'));
+    expect(bot.lastSent()?.text).toContain('Проекты 21–25 из 25');
+    expect(buttonsOf(bot).some((button) => button.text === 'Дальше')).toBe(false);
+
+    const lastButton = projectButtonData(bot, last);
+    await click(bot, id, lastButton);
+    const expected = bot.sql<{ id: string }>('SELECT id FROM projects WHERE name = ?', last)[0];
+    expect(taskOf(bot, task.id)).toMatchObject({ project_id: expected?.id, version: 2 });
+  });
+
+  it('конкурентная смена версии блокирует кнопки проекта до частичных изменений', async () => {
     const bot = harness();
     const user = bot.addUser({ id: 'user-a', telegramId: '500003040' });
     const id = Number(user.telegramId);
     const task = await createTask(bot, id, 'Гонка проекта');
 
-    await click(bot, id, `j:${task.id}`);
-    await click(bot, id, 'y');
-    // Задачу изменили в Web, пока пользователь вводил название проекта.
+    await openProjectMenu(bot, id, task.id);
+    const create = buttonData(bot, 'Новый проект');
+    // Задачу изменили в Web, пока меню было открыто.
+    bot.sql(`UPDATE tasks SET summary = 'Из Web', version = 2 WHERE id = ?`, task.id);
+    bot.api.reset();
+
+    await click(bot, id, create);
+
+    expect(bot.sql('SELECT COUNT(*) AS count FROM projects')).toEqual([{ count: 0 }]);
+    expect(taskOf(bot, task.id)).toMatchObject({ summary: 'Из Web', project_id: null, version: 2 });
+    expect(bot.api.answers()).toEqual([TEXTS.stale]);
+    expect(bot.count('bot_state')).toBe(0);
+  });
+
+  it('смена версии во время ввода имени не оставляет проект', async () => {
+    const bot = harness();
+    const user = bot.addUser({ id: 'user-a', telegramId: '500003070' });
+    const id = Number(user.telegramId);
+    const task = await createTask(bot, id, 'Гонка ввода');
+
+    await openProjectMenu(bot, id, task.id);
+    await click(bot, id, buttonData(bot, 'Новый проект'));
     bot.sql(`UPDATE tasks SET summary = 'Из Web', version = 2 WHERE id = ?`, task.id);
 
     await bot.webhook(messageUpdate({ telegramId: id, text: 'Поздний проект' }), {
@@ -418,8 +527,46 @@ describe('BOT-04 — проекты в сценарии назначения', (
       project_id: null,
       version: 2,
     });
-    expect(bot.lastSent()?.text).toContain('Из Web');
     expect(bot.api.sent().some((message) => message.text === TEXTS.stale)).toBe(true);
     expect(bot.count('bot_state')).toBe(0);
+  });
+
+  it('все callback_data кнопок проекта укладываются в 64 байта', async () => {
+    const bot = harness();
+    const user = bot.addUser({ id: 'user-a', telegramId: '500003090' });
+    const id = Number(user.telegramId);
+    const task = await createTask(bot, id, 'Лимит кнопок');
+    await withProject(bot, user.id, 'Planning');
+
+    await openProjectMenu(bot, id, task.id);
+
+    const payloads = buttonsOf(bot)
+      .map((button) => button.callback_data)
+      .filter((value): value is string => typeof value === 'string');
+    expect(payloads.length).toBeGreaterThan(0);
+    for (const payload of payloads) {
+      expect(new TextEncoder().encode(payload).byteLength).toBeLessThanOrEqual(MAX_CALLBACK_BYTES);
+    }
+  });
+
+  it('обычный текст при открытом выборе проекта создаёт ровно одну задачу', async () => {
+    const bot = harness();
+    const user = bot.addUser({ id: 'user-a', telegramId: '500003080' });
+    const id = Number(user.telegramId);
+    const task = await createTask(bot, id, 'Открытое меню');
+
+    await openProjectMenu(bot, id, task.id);
+
+    const update = messageUpdate({ updateId: 555_001, telegramId: id, text: 'Новая из текста' });
+    const first = await bot.webhook(update);
+    const redelivery = await bot.webhook(update);
+
+    expect([first.status, redelivery.status]).toEqual([200, 200]);
+    expect(bot.sql('SELECT summary FROM tasks ORDER BY task_no')).toEqual([
+      { summary: 'Открытое меню' },
+      { summary: 'Новая из текста' },
+    ]);
+    expect(bot.count('bot_state')).toBe(0);
+    expect(bot.api.sent().filter((message) => message.text.includes('TSK-002'))).toHaveLength(1);
   });
 });

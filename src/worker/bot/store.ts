@@ -16,7 +16,11 @@ export const BOT_UPDATE_RETENTION_SECONDS = 72 * 60 * 60;
 export const BOT_STATE_TTL_SECONDS = 10 * 60;
 const CLEANUP_LIMIT = 100;
 
-export type BotStateAction = 'edit_summary' | 'edit_description' | 'pick_project' | 'new_project';
+/**
+ * Только текстовые режимы: выбор проекта привязан не к состоянию пользователя,
+ * а к задаче и версии в самой кнопке (BOT-04).
+ */
+export type BotStateAction = 'edit_summary' | 'edit_description' | 'new_project';
 
 export interface BotState {
   readonly action: BotStateAction;
@@ -107,7 +111,6 @@ interface BotStateRow {
 const STATE_ACTIONS: readonly BotStateAction[] = [
   'edit_summary',
   'edit_description',
-  'pick_project',
   'new_project',
 ];
 
