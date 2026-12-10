@@ -10,7 +10,7 @@
 | TSK-004 | CRITICAL | DONE | Developer | 003 | Auth implementation, user mapping, sessions, logout, CSRF, ownership middleware | AC-03, AC-04 |
 | TSK-005 | CRITICAL | DONE | Developer | 002,004 | CRUD задач и личных проектов, назначение, номера/версии, изоляция, две миграции, серверная история DONE, поиск, страницы и счётчики. Финальное ревью APPROVED | AC-05–08 и AC-05P/06D/07P/08P/08H/08M |
 | TSK-006 | MAJOR | DONE | Developer | 005 | Kanban интегрирован и принят PO с оговорками. Доказательства и оставшиеся проверки перечислены ниже | AC-09–11 |
-| TSK-007 | MAJOR | BACKLOG | Developer | 006 | [Compact View и пользовательские настройки](tasks/TSK-007/TASK.md), постановка согласована PO, готова к запуску | AC-12–15 |
+| TSK-007 | MAJOR | DONE | Developer | 006 | [Compact View и пользовательские настройки](tasks/TSK-007/TASK.md), принято PO и интегрировано в [PR #1](https://github.com/levchenkodenis63/TaskBoard/pull/1) | AC-12–15 |
 | TSK-008 | CRITICAL | BACKLOG | Developer | 004,005 | Bot webhook, onboarding, быстрый ввод, меню, callbacks, редактирование, проекты и списки DONE, idempotency | AC-16–18 |
 | TSK-009 | MAJOR | BACKLOG | Developer | 003,004,007,008 | Mini App, общий frontend, безопасная привязка, deep links | AC-19 |
 | TSK-010 | MAJOR | BACKLOG | Developer | 007,009 | PWA, install, public shell cache, offline state, sync/focus/poll, session cleanup | AC-20–22 |
@@ -35,6 +35,12 @@ TSK-001 и TSK-002 завершены. Владелец принял TSK-002 п�
 | Проекты в D1 | В `0003` локальный workerd и удалённая D1 воспроизвели `LIKE or GLOB pattern too complex`. После `0005` Lead подтвердил на staging сохранность проектов, задач и связей, создание 201, конфликт имени 409, перекраску с перечитыванием 200 и отказ для некорректного цвета 400. Сценарий BUG-001 подтверждён в Chromium. Прочие сценарии S1–S5 оцениваются по отдельным доказательствам. |
 | Telegram OIDC | На staging подтверждены 302 в Telegram, callback и запрос номера. PO подтвердил, что приложение работает после промежуточного развёртывания. Завершённый OIDC-вход, cookie после reload, отказ передачи телефона, фактические claims, версии клиентов и остальные целевые desktop/mobile/Telegram клиенты отдельно не задокументированы. AC-02 остаётся PARTIAL, остаток — TSK-011. Проверить доступность Telegram и Cloudflare для целевых пользователей. |
 | Kanban и финальная приёмка | Локальные автоматические проверки TSK-006 прошли, BUG-001 проверен на staging в Chromium 390 px. Полный ручной и визуальный прогон S6–S17 и все составляющие S18 документально не закрыты. Сохранять статусы отдельных сценариев по [чек-листу TSK-006](TASK_REPORT.md). Неподтверждённые проверки включить в интеграционную приёмку TSK-011 и TSK-012. |
+
+## TSK-007 и обновление staging
+
+10 декабря 2026 года после приёмки PO [PR #1](https://github.com/levchenkodenis63/TaskBoard/pull/1) слит в `main` коммитом `aa3df37`. Этот коммит развёрнут на [Cloudflare staging](https://taskboard-staging.levchenkodenis63.workers.dev/), Worker version `5d99d30d-f9ae-4062-b9e1-12788e96cfb6`, 100% трафика. Предыдущая версия для отката — `5d518f22-bbcb-4ada-aa85-b855fe2031c7`. Миграции D1 не выполнялись.
+
+После deploy главная и health вернули 200, приватные `/api/v1/me` и `/api/v1/tasks` без сессии — 401, старт Telegram — 302. Опубликованные JS и CSS побайтово совпали со сборкой `aa3df37`. Авторизованный прогон Compact на staging не выполнялся. Интеграционная приёмка MVP остаётся в TSK-011 и TSK-012.
 
 ## Defects & Known Issues
 
