@@ -15,6 +15,7 @@ const MIGRATIONS = [
   '0003_projects.sql',
   '0004_completed_at.sql',
   '0005_project_color_check.sql',
+  '0006_bot_state.sql',
 ] as const;
 const MIGRATIONS_DIR = join(import.meta.dirname, '..', '..', 'migrations');
 
@@ -203,6 +204,7 @@ export interface TestEnvOptions {
   readonly oidcClientId?: string;
   readonly oidcClientSecret?: string;
   readonly botToken?: string;
+  readonly webhookSecret?: string;
   readonly withoutSecrets?: boolean;
 }
 
@@ -266,11 +268,13 @@ export function createTestEnv(
     OIDC_CLIENT_ID: options.oidcClientId ?? 'test-client-id',
     OIDC_CLIENT_SECRET: options.oidcClientSecret ?? 'test-client-secret',
     TELEGRAM_BOT_TOKEN: options.botToken ?? 'test-bot-token',
+    TELEGRAM_WEBHOOK_SECRET: options.webhookSecret,
   };
   if (options.withoutSecrets) {
     delete base.OIDC_CLIENT_ID;
     delete base.OIDC_CLIENT_SECRET;
     delete base.TELEGRAM_BOT_TOKEN;
+    delete base.TELEGRAM_WEBHOOK_SECRET;
   }
   return base;
 }

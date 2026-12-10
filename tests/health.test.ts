@@ -47,6 +47,28 @@ describe('worker routes', () => {
     expect(webhook.headers.get('content-type')).toContain('application/json');
   });
 
+  it('POST /telegram/webhook без конфигурации → нейтральный 503, не SPA', async () => {
+    const response = await app.request(
+      '/telegram/webhook',
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'X-Telegram-Bot-Api-Secret-Token': 'synthetic-secret',
+        },
+        body: JSON.stringify({ update_id: 1 }),
+      },
+      createEnv(),
+    );
+
+    expect(response.status).toBe(503);
+    expect(response.headers.get('content-type')).toContain('application/json');
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    const payload = await response.text();
+    expect(payload).not.toContain('DB');
+    expect(payload).not.toContain('stack');
+  });
+
   it('клиентский маршрут отдаёт index.html', async () => {
     const response = await app.request('/board', {}, createEnv());
 

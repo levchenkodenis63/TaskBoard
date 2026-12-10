@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { Task } from '../shared/dto';
 import { createApiClient } from './api/client';
 import { createBoardController, type BoardController, type BoardState } from './board/controller';
@@ -47,6 +47,91 @@ type EditorState =
   | null;
 type ProjectDialogState = { mode: 'create' } | { mode: 'edit'; id: string } | null;
 
+/**
+ * Web-ссылка «Открыть задачу» из бота (TSK-008, BOT-06): `/tasks/{uuid}`.
+ * Принимается только ровно один сегмент с UUID, без query, хэша и потомков,
+ * поэтому из URL нельзя передать чужой путь или параметры.
+ */
+const TASK_DEEP_LINK_RE =
+  /^\/tasks\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/?$/i;
+
+export function parseTaskDeepLink(pathname: string): string | null {
+  if (typeof pathname !== 'string') return null;
+  const match = TASK_DEEP_LINK_RE.exec(pathname);
+  const id = match?.[1];
+  return id ? id.toLowerCase() : null;
+}
+
+/** Возврат в существующий OIDC — только проверенный относительный путь. */
+export function deepLinkLoginPath(taskId: string): string {
+  return `/auth/telegram/start?return=${encodeURIComponent(`/tasks/${taskId}`)}`;
+}
+
+/** Метка однократного авто-перехода, чтобы прямой вход не зацикливался. */
+const DEEP_LINK_REDIRECT_KEY = 'taskboard:deep-link-redirect';
+
+export type DeepLinkStatus = 'none' | 'idle' | 'loading' | 'ready' | 'unavailable';
+
+export interface DeepLinkState {
+  readonly status: DeepLinkStatus;
+  readonly task: Task | null;
+}
+
+export type SessionStatusLike = 'loading' | 'anonymous' | 'expired' | 'ready' | 'error';
+
+export interface DeepLinkRequest {
+  readonly taskId: string;
+  readonly userId: string | null;
+  /** Номер попытки: смена сессии или новая загрузка делают ответ устаревшим. */
+  readonly epoch: number;
+}
+
+export interface DeepLinkContext {
+  readonly session: SessionStatusLike;
+  readonly userId: string | null;
+}
+
+/**
+ * Можно ли применить прочитанную задачу к экрану (TSK-008, BOT-06).
+ * Поздний ответ не открывает карточку, если сессия уже не готова (logout, 401,
+ * истёкшая сессия), сменился пользователь или запрос заменён новым.
+ */
+export function canApplyDeepLinkTask(
+  request: DeepLinkRequest,
+  context: DeepLinkContext,
+  currentEpoch: number,
+): boolean {
+  if (request.epoch !== currentEpoch) return false;
+  if (context.session !== 'ready') return false;
+  if (context.userId === null || context.userId !== request.userId) return false;
+  return true;
+}
+
+/**
+ * Задача для штатного редактора: только успешно загруженная карточка.
+ * Загрузка, недоступность и закрытая ссылка редактор не открывают.
+ */
+export function deepLinkEditorTask(state: DeepLinkState): Task | null {
+  return state.status === 'ready' ? state.task : null;
+}
+
+function readRedirectFlag(taskId: string | null): boolean {
+  if (!taskId || typeof window === 'undefined') return true;
+  try {
+    return window.sessionStorage.getItem(DEEP_LINK_REDIRECT_KEY) === taskId;
+  } catch {
+    return true;
+  }
+}
+
+function writeRedirectFlag(taskId: string): void {
+  try {
+    window.sessionStorage.setItem(DEEP_LINK_REDIRECT_KEY, taskId);
+  } catch {
+    // Приватный режим без storage: авто-переход выполняется один раз за загрузку.
+  }
+}
+
 /** Единственная точка входа SPA: сессия, доска, проекты и редакторы. */
 export function App() {
   const controller = useMemo(
@@ -55,6 +140,22 @@ export function App() {
   );
   const state = useBoardState(controller);
   const width = useViewportWidth();
+
+  const deepLinkTaskId = useMemo(
+    () => (typeof window === 'undefined' ? null : parseTaskDeepLink(window.location.pathname)),
+    [],
+  );
+  const [deepLink, setDeepLink] = useState<DeepLinkState>(() =>
+    deepLinkTaskId ? { status: 'idle', task: null } : { status: 'none', task: null },
+  );
+  const redirectAttempted = useRef(false);
+  const wasReady = useRef(false);
+  const deepLinkEpoch = useRef(0);
+  const deepLinkRequest = useRef<DeepLinkRequest | null>(null);
+  const [deepLinkRetry, setDeepLinkRetry] = useState(0);
+  if (state.session === 'ready') wasReady.current = true;
+  const sessionRef = useRef({ session: state.session, userId: state.userId });
+  sessionRef.current = { session: state.session, userId: state.userId };
 
   useEffect(() => {
     void controller.start();
@@ -80,6 +181,64 @@ export function App() {
     };
   }, [controller]);
 
+  // Прямой переход по ссылке без сессии: один переход в существующий OIDC
+  // с проверенным относительным return; повторно не перенаправляем.
+  useEffect(() => {
+    if (!deepLinkTaskId || redirectAttempted.current) return;
+    if (state.session !== 'anonymous' && state.session !== 'expired') return;
+    // После выхода авто-переход не повторяется: ссылка остаётся в кнопке входа.
+    if (wasReady.current) return;
+    if (readRedirectFlag(deepLinkTaskId)) return;
+    redirectAttempted.current = true;
+    writeRedirectFlag(deepLinkTaskId);
+    window.location.assign(deepLinkLoginPath(deepLinkTaskId));
+  }, [deepLinkTaskId, state.session]);
+
+  // Чтение задачи: одна попытка на пару «ссылка + пользователь». Ответ
+  // применяется только к той же сессии, тому же пользователю и той же попытке,
+  // поэтому поздний ответ после logout/401/смены пользователя карточку не
+  // открывает, а неудачная загрузка не зацикливается.
+  useEffect(() => {
+    if (!deepLinkTaskId) return;
+
+    if (state.session !== 'ready' || state.userId === null) {
+      deepLinkEpoch.current += 1;
+      deepLinkRequest.current = null;
+      setDeepLink((current) =>
+        current.status === 'idle' || current.status === 'none'
+          ? current
+          : { status: 'idle', task: null },
+      );
+      return;
+    }
+
+    const active = deepLinkRequest.current;
+    if (active && active.userId === state.userId && active.taskId === deepLinkTaskId) {
+      return;
+    }
+
+    deepLinkEpoch.current += 1;
+    const request: DeepLinkRequest = {
+      taskId: deepLinkTaskId,
+      userId: state.userId,
+      epoch: deepLinkEpoch.current,
+    };
+    deepLinkRequest.current = request;
+    setDeepLink({ status: 'loading', task: null });
+
+    void controller.loadTask(deepLinkTaskId).then((task) => {
+      if (deepLinkRequest.current !== request) return;
+      if (!canApplyDeepLinkTask(request, sessionRef.current, deepLinkEpoch.current)) return;
+      setDeepLink(task ? { status: 'ready', task } : { status: 'unavailable', task: null });
+    });
+  }, [controller, deepLinkRetry, deepLinkTaskId, state.session, state.userId]);
+
+  const retryDeepLink = useCallback(() => {
+    deepLinkRequest.current = null;
+    setDeepLink({ status: 'idle', task: null });
+    setDeepLinkRetry((attempt) => attempt + 1);
+  }, []);
+
   if (state.session === 'loading') {
     return (
       <SessionFrame>
@@ -91,6 +250,9 @@ export function App() {
   }
 
   if (state.session === 'anonymous' || state.session === 'expired') {
+    const loginHref = deepLinkTaskId
+      ? deepLinkLoginPath(deepLinkTaskId)
+      : '/auth/telegram/start';
     return (
       <SessionFrame>
         <p className="mb-2 text-sm text-[var(--tb-muted)]">
@@ -98,7 +260,9 @@ export function App() {
             ? 'Сессия истекла. Войдите снова, чтобы увидеть свою доску.'
             : state.logoutPending
               ? 'Приватные данные убраны с экрана, но сервер не подтвердил выход.'
-              : 'Войдите через Telegram, чтобы открыть свою доску задач.'}
+              : deepLinkTaskId
+                ? 'Чтобы открыть задачу из Telegram, войдите снова.'
+                : 'Войдите через Telegram, чтобы открыть свою доску задач.'}
         </p>
         {state.logoutPending ? (
           <div className="mb-4 flex flex-col items-center gap-2">
@@ -115,7 +279,7 @@ export function App() {
           </div>
         ) : null}
         <a
-          href="/auth/telegram/start"
+          href={loginHref}
           className="inline-flex min-h-[44px] items-center justify-center rounded-lg bg-[var(--tb-accent)] px-4 text-sm font-semibold text-white"
         >
           Войти через Telegram
@@ -137,7 +301,16 @@ export function App() {
     );
   }
 
-  return <BoardScreen controller={controller} state={state} width={width} />;
+  return (
+    <BoardScreen
+      key={state.userId ?? 'anonymous'}
+      controller={controller}
+      state={state}
+      width={width}
+      deepLink={deepLink}
+      onRetryDeepLink={retryDeepLink}
+    />
+  );
 }
 
 function SessionFrame({ children }: { children: ReactNode }) {
@@ -155,15 +328,31 @@ function BoardScreen({
   controller,
   state,
   width,
+  deepLink,
+  onRetryDeepLink,
 }: {
   controller: BoardController;
   state: BoardState;
   width: number;
+  deepLink: DeepLinkState;
+  onRetryDeepLink: () => void;
 }) {
   const [editor, setEditor] = useState<EditorState>(null);
   const [projectDialog, setProjectDialog] = useState<ProjectDialogState>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [projectsOpen, setProjectsOpen] = useState(false);
+  const openedDeepLink = useRef<string | null>(null);
+
+  // Своя задача из ссылки открывается в штатном редакторе ровно один раз и
+  // только после успешной загрузки; чужой, отсутствующий UUID и сбой сети
+  // нейтрально сообщают о недоступности без редактора.
+  const deepLinkTask = deepLinkEditorTask(deepLink);
+  useEffect(() => {
+    if (!deepLinkTask) return;
+    if (openedDeepLink.current === deepLinkTask.id) return;
+    openedDeepLink.current = deepLinkTask.id;
+    setEditor({ mode: 'edit', task: deepLinkTask });
+  }, [deepLinkTask]);
 
   const openTask = (task: Task) => {
     setEditor({ mode: 'edit', task });
@@ -223,6 +412,26 @@ function BoardScreen({
         </aside>
 
         <main className="min-w-0 flex-1 p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] sm:p-5">
+          {deepLink.status === 'loading' ? (
+            <p role="status" className="mb-3 text-xs text-[var(--tb-muted)]">
+              Открываем задачу из ссылки…
+            </p>
+          ) : null}
+          {deepLink.status === 'unavailable' ? (
+            <div
+              role="alert"
+              className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-[var(--tb-line)] bg-[var(--tb-surface)] px-3 py-2 text-xs"
+            >
+              <span>Задача недоступна: возможно, ссылка неверна или задача удалена.</span>
+              <button
+                type="button"
+                className={`${BUTTON_BASE} min-h-[28px] px-2`}
+                onClick={onRetryDeepLink}
+              >
+                Повторить
+              </button>
+            </div>
+          ) : null}
           <div className="mb-3 flex flex-wrap items-start gap-2">
             <div className="min-w-0">
               <h2 className="text-xl font-bold tracking-tight">{title}</h2>

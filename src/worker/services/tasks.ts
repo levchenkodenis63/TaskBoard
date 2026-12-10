@@ -22,7 +22,7 @@ const decoder = new TextDecoder();
 const STATUS_RANK: Record<Status, number> = { BACKLOG: 0, IN_PROGRESS: 1, DONE: 2 };
 
 const PERIODS = ['today', '7d', '30d', 'all'] as const;
-type Period = (typeof PERIODS)[number];
+export type Period = (typeof PERIODS)[number];
 type View = 'board' | 'history';
 
 export interface TaskListQuery {
@@ -88,6 +88,28 @@ export type UpdateTaskResult =
 export type DeleteTaskResult =
   | { ok: true }
   | { ok: false; reason: 'not_found' | 'version_conflict' };
+
+/**
+ * Дополнительное условие записи, которое вычисляется в той же транзакции, что и
+ * сама запись: так вызывающая сторона (бот) связывает дедупликацию Update,
+ * учёт квоты и допустимую мутацию атомарно, без предварительного SELECT.
+ * `sql` подставляется как `AND (sql)` в WHERE записи.
+ */
+export interface WriteCondition {
+  readonly sql: string;
+  readonly params: readonly unknown[];
+}
+
+/**
+ * Операция записи, подготовленная для составного `D1.batch()`.
+ * `statements` можно объединить с другими записями в одной транзакции (так
+ * TSK-008 связывает дедупликацию Update с изменением задачи), а `resolve`
+ * разбирает результаты именно своих statements.
+ */
+export interface BatchedOperation<T> {
+  readonly statements: D1PreparedStatement[];
+  readonly resolve: (results: readonly D1Result[]) => Promise<T>;
+}
 
 function iso(nowSeconds: number): string {
   return new Date(nowSeconds * 1000).toISOString();
@@ -709,17 +731,23 @@ export async function listTasks(
   return { ok: true, snapshot };
 }
 
-export async function createTask(
+/**
+ * Подготавливает создания задачи: INSERT с RETURNING task_no и инкремент
+ * `users.next_task_no` в одном batch. `resolve` вызывается с результатами,
+ * соответствующими возвращённым statements (в том же порядке).
+ */
+export function createTaskBatch(
   db: D1Database,
   userId: string,
   input: CreateTaskInput,
   nowSeconds: number,
-): Promise<CreateTaskResult> {
+  condition?: WriteCondition,
+): BatchedOperation<CreateTaskResult> {
   const nowIso = iso(nowSeconds);
   const id = crypto.randomUUID();
   const completedAt = input.status === 'DONE' ? nowIso : null;
 
-  const results = await db.batch([
+  const statements = [
     db
       .prepare(
         `INSERT INTO tasks
@@ -729,6 +757,7 @@ export async function createTask(
          FROM users u
          WHERE u.id = ?
            AND (? IS NULL OR EXISTS (SELECT 1 FROM projects p WHERE p.id = ? AND p.user_id = ?))
+           ${condition ? `AND (${condition.sql})` : ''}
          RETURNING task_no`,
       )
       .bind(
@@ -746,6 +775,7 @@ export async function createTask(
         input.projectId,
         input.projectId,
         userId,
+        ...(condition?.params ?? []),
       ),
     db
       .prepare(
@@ -753,39 +783,58 @@ export async function createTask(
          WHERE id = ? AND EXISTS (SELECT 1 FROM tasks WHERE id = ? AND user_id = ?)`,
       )
       .bind(userId, id, userId),
-  ]);
-
-  const inserted = (results[0]?.results ?? []) as Array<{ task_no?: number }>;
-  const taskNo = inserted[0]?.task_no;
-  if (typeof taskNo !== 'number') {
-    return { ok: false, reason: 'project_not_found' };
-  }
+  ];
 
   return {
-    ok: true,
-    task: {
-      id,
-      key: taskKey(taskNo),
-      summary: input.summary,
-      description: input.description,
-      status: input.status,
-      priority: input.priority,
-      projectId: input.projectId,
-      completedAt,
-      version: 1,
-      createdAt: nowIso,
-      updatedAt: nowIso,
+    statements,
+    resolve: async (results: readonly D1Result[]): Promise<CreateTaskResult> => {
+      const inserted = (results[0]?.results ?? []) as Array<{ task_no?: number }>;
+      const taskNo = inserted[0]?.task_no;
+      if (typeof taskNo !== 'number') {
+        return { ok: false, reason: 'project_not_found' };
+      }
+      return {
+        ok: true,
+        task: {
+          id,
+          key: taskKey(taskNo),
+          summary: input.summary,
+          description: input.description,
+          status: input.status,
+          priority: input.priority,
+          projectId: input.projectId,
+          completedAt,
+          version: 1,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+      };
     },
   };
 }
 
-export async function updateTask(
+export async function createTask(
+  db: D1Database,
+  userId: string,
+  input: CreateTaskInput,
+  nowSeconds: number,
+): Promise<CreateTaskResult> {
+  const operation = createTaskBatch(db, userId, input, nowSeconds);
+  return operation.resolve(await db.batch(operation.statements));
+}
+
+/**
+ * Подготавливает PATCH задачи: одна проверка `owner/version` живёт прямо в
+ * записи, поэтому операцию можно объединить с дедупликацией Update.
+ */
+export function updateTaskBatch(
   db: D1Database,
   userId: string,
   taskId: string,
   input: UpdateTaskInput,
   nowSeconds: number,
-): Promise<UpdateTaskResult> {
+  condition?: WriteCondition,
+): BatchedOperation<UpdateTaskResult> {
   const nowIso = iso(nowSeconds);
   const sets: string[] = [];
   const params: unknown[] = [];
@@ -828,30 +877,44 @@ export async function updateTask(
     params.push(input.projectId, userId);
   }
 
-  const result = await db
-    .prepare(
-      `UPDATE tasks SET ${sets.join(', ')} WHERE id = ? AND user_id = ? AND version = ? ${projectCheck}
-       RETURNING id, task_no AS taskNo, summary, description, status, priority,
-                 project_id AS projectId, completed_at AS completedAt, version,
-                 created_at AS createdAt, updated_at AS updatedAt`,
-    )
-    .bind(...params)
-    .all<TaskRow>();
+  const statements = [
+    db
+      .prepare(
+        `UPDATE tasks SET ${sets.join(', ')} WHERE id = ? AND user_id = ? AND version = ? ${projectCheck}
+           ${condition ? `AND (${condition.sql})` : ''}
+         RETURNING id, task_no AS taskNo, summary, description, status, priority,
+                   project_id AS projectId, completed_at AS completedAt, version,
+                   created_at AS createdAt, updated_at AS updatedAt`,
+      )
+      .bind(...params, ...(condition?.params ?? [])),
+  ];
 
-  const rows = result.results ?? [];
-  if (rows.length === 0) {
-    const existing = await db
-      .prepare('SELECT version FROM tasks WHERE id = ? AND user_id = ? LIMIT 1')
-      .bind(taskId, userId)
-      .first<{ version: number }>();
-    if (!existing) return { ok: false, reason: 'not_found' };
-    if (existing.version !== input.version) return { ok: false, reason: 'version_conflict' };
-    return { ok: false, reason: 'project_not_found' };
-  }
+  return {
+    statements,
+    resolve: async (results: readonly D1Result[]): Promise<UpdateTaskResult> => {
+      const rows = (results[0]?.results ?? []) as TaskRow[];
+      const row = rows[0];
+      if (row) return { ok: true, task: mapTask(row) };
+      const existing = await db
+        .prepare('SELECT version FROM tasks WHERE id = ? AND user_id = ? LIMIT 1')
+        .bind(taskId, userId)
+        .first<{ version: number }>();
+      if (!existing) return { ok: false, reason: 'not_found' };
+      if (existing.version !== input.version) return { ok: false, reason: 'version_conflict' };
+      return { ok: false, reason: 'project_not_found' };
+    },
+  };
+}
 
-  const row = rows[0];
-  if (!row) return { ok: false, reason: 'not_found' };
-  return { ok: true, task: mapTask(row) };
+export async function updateTask(
+  db: D1Database,
+  userId: string,
+  taskId: string,
+  input: UpdateTaskInput,
+  nowSeconds: number,
+): Promise<UpdateTaskResult> {
+  const operation = updateTaskBatch(db, userId, taskId, input, nowSeconds);
+  return operation.resolve(await db.batch(operation.statements));
 }
 
 export async function deleteTask(
@@ -874,4 +937,150 @@ export async function deleteTask(
     return { ok: false, reason: 'version_conflict' };
   }
   return { ok: true };
+}
+
+/**
+ * Ограниченная порция задач одного статуса для списков Telegram-бота
+ * (TSK-008, API.md §4). Порядок — как у доски: приоритет, затем время (для DONE —
+ * completedAt) и task_no. Продолжение — по последней строке сортировки (keyset),
+ * а не по смещению: жёсткого предела страниц нет, строки не повторяются и не
+ * теряются при стабильных данных.
+ */
+export interface StatusPageCursor {
+  readonly priority: Priority;
+  /**
+   * Нормализованное время сортировки последней показанной строки.
+   * `null` — у строки нет даты (например, `created_at IS NULL`): такие строки
+   * идут после датированных при `ORDER BY ... DESC`, и продолжение внутри их
+   * группы идёт по `task_no`.
+   */
+  readonly sortAt: string | null;
+  readonly taskNo: number;
+}
+
+/** Границы периода DONE фиксируются на первой странице (момент расчёта). */
+export interface StatusPageBounds {
+  readonly lower: string | null;
+  readonly upper: string | null;
+}
+
+export interface StatusPageQuery {
+  readonly status: Status;
+  readonly period: Period;
+  readonly limit: number;
+  /** Продолжение после указанной строки; null/undefined — первая страница. */
+  readonly cursor?: StatusPageCursor | null;
+  /** Границы периода из первой страницы; без них считаются от текущего момента. */
+  readonly bounds?: StatusPageBounds | null;
+}
+
+export interface StatusPage {
+  readonly tasks: Task[];
+  /** Задач в статусе с учётом периода (для DONE — за период). */
+  readonly total: number;
+  /** DONE вне выбранного периода: столько задач скрыто. */
+  readonly hiddenDone: number;
+  /** Границы периода, использованные для этой страницы. */
+  readonly bounds: StatusPageBounds;
+  /** Строка, после которой продолжается список, либо null в конце. */
+  readonly nextCursor: StatusPageCursor | null;
+}
+
+export const STATUS_PAGE_DEFAULT_LIMIT = 10;
+
+const STATUS_PAGE_ORDER = `${PRIORITY_RANK_SQL} ASC, ${SORT_NORM_SQL} DESC, t.task_no DESC`;
+
+/**
+ * Предикат продолжения согласован с SQL-сортировкой: `ORDER BY priority,
+ * sort DESC, task_no DESC` в SQLite ставит строки без даты последними, поэтому
+ * после датированной строки в ту же выборку входят и строки `sort IS NULL`,
+ * а внутри группы NULL продолжение идёт по убыванию `task_no`.
+ */
+function keysetSql(cursor: StatusPageCursor | null | undefined): string {
+  if (!cursor) return '';
+  const rank = PRIORITY_ORDER[cursor.priority];
+  if (cursor.sortAt === null) {
+    return ` AND (
+      ${PRIORITY_RANK_SQL} > ${rank}
+      OR (${PRIORITY_RANK_SQL} = ${rank} AND ${SORT_NORM_SQL} IS NULL AND t.task_no < ?)
+    )`;
+  }
+  return ` AND (
+    ${PRIORITY_RANK_SQL} > ${rank}
+    OR (${PRIORITY_RANK_SQL} = ${rank} AND (${SORT_NORM_SQL} < ? OR ${SORT_NORM_SQL} IS NULL))
+    OR (${PRIORITY_RANK_SQL} = ${rank} AND ${SORT_NORM_SQL} = ? AND t.task_no < ?)
+  )`;
+}
+
+function keysetParams(cursor: StatusPageCursor | null | undefined): unknown[] {
+  if (!cursor) return [];
+  if (cursor.sortAt === null) return [cursor.taskNo];
+  return [cursor.sortAt, cursor.sortAt, cursor.taskNo];
+}
+
+/** Ключ сортировки строки: `null`, если даты нет (согласовано с SQL). */
+function pageSortKeyOf(row: TaskRow): string | null {
+  const value = row.status === 'DONE' ? row.completedAt : row.createdAt;
+  const parsed = instantMs(value);
+  return parsed === null ? null : new Date(parsed).toISOString();
+}
+
+export async function listStatusPage(
+  db: D1Database,
+  userId: string,
+  query: StatusPageQuery,
+  nowSeconds: number,
+): Promise<StatusPage> {
+  const limit = Math.min(Math.max(query.limit, 1), 50);
+  const bounds: StatusPageBounds =
+    query.status === 'DONE' && query.period !== 'all'
+      ? (query.bounds ?? periodBounds(query.period, 'UTC', nowSeconds))
+      : { lower: null, upper: null };
+
+  const params: unknown[] = [userId, query.status];
+  let periodSql = '';
+  if (query.status === 'DONE' && query.period !== 'all') {
+    periodSql = ` AND ${COMPLETED_NORM} >= ? AND ${COMPLETED_NORM} <= ?`;
+    params.push(bounds.lower, bounds.upper);
+  }
+
+  const countSql = `SELECT
+      COUNT(*) AS total,
+      (SELECT COUNT(*) FROM tasks h WHERE h.user_id = ? AND h.status = 'DONE') AS doneAll
+    FROM tasks t WHERE t.user_id = ? AND t.status = ?${periodSql}`;
+
+  // Читается на одну строку больше лимита: наличие продолжения видно по факту.
+  const pageSql = `${PAGE_SELECT}
+    WHERE t.user_id = ? AND t.status = ?${periodSql}${keysetSql(query.cursor)}
+    ORDER BY ${STATUS_PAGE_ORDER}
+    LIMIT ?`;
+
+  const results = await db.batch([
+    db.prepare(countSql).bind(userId, ...params),
+    db.prepare(pageSql).bind(...params, ...keysetParams(query.cursor), limit + 1),
+  ]);
+
+  const counts = ((results[0]?.results ?? []) as Array<{ total: number; doneAll: number }>)[0];
+  const total = counts?.total ?? 0;
+  const doneAll = counts?.doneAll ?? 0;
+  const rows = (results[1]?.results ?? []) as TaskRow[];
+  const hasMore = rows.length > limit;
+  const page = hasMore ? rows.slice(0, limit) : rows;
+  const last = page[page.length - 1];
+
+  return {
+    tasks: page.map(mapTask),
+    total,
+    hiddenDone:
+      query.status === 'DONE' && query.period !== 'all' ? Math.max(0, doneAll - total) : 0,
+    bounds,
+    nextCursor:
+      hasMore && last
+        ? {
+            priority: last.priority,
+            sortAt: pageSortKeyOf(last),
+            taskNo: last.taskNo,
+          }
+        : null,
+  };
 }

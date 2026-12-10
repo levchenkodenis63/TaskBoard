@@ -5,3 +5,6 @@ OIDC_ISSUER=https://oauth.telegram.org
 OIDC_CLIENT_ID=placeholder-test-client-id
 OIDC_CLIENT_SECRET=placeholder-test-client-secret
 TELEGRAM_BOT_TOKEN=placeholder-test-bot-token
+# Отдельный секрет заголовка X-Telegram-Bot-Api-Secret-Token (TSK-008).
+# Допустимы A–Z, a–z, 0–9, _ и -, длина 1–256.
+TELEGRAM_WEBHOOK_SECRET=synthetic-webhook-secret-for-local-tests

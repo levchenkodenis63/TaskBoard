@@ -11,7 +11,7 @@
 | TSK-005 | CRITICAL | DONE | Developer | 002,004 | CRUD задач и личных проектов, назначение, номера/версии, изоляция, две миграции, серверная история DONE, поиск, страницы и счётчики. Финальное ревью APPROVED | AC-05–08 и AC-05P/06D/07P/08P/08H/08M |
 | TSK-006 | MAJOR | DONE | Developer | 005 | Kanban интегрирован и принят PO с оговорками. Доказательства и оставшиеся проверки перечислены ниже | AC-09–11 |
 | TSK-007 | MAJOR | DONE | Developer | 006 | [Compact View и пользовательские настройки](tasks/TSK-007/TASK.md), принято PO и интегрировано в [PR #1](https://github.com/levchenkodenis63/TaskBoard/pull/1) | AC-12–15 |
-| TSK-008 | CRITICAL | BACKLOG | Developer | 004,005 | Bot webhook, onboarding, быстрый ввод, меню, callbacks, редактирование, проекты и списки DONE, idempotency | AC-16–18 |
+| TSK-008 | CRITICAL | BACKLOG | Developer | 004,005 | [Telegram Bot](tasks/TSK-008/TASK.md): webhook, onboarding, быстрый ввод, меню, callbacks, редактирование, проекты, история DONE, дедупликация и Web-ссылка на задачу | AC-16–18 |
 | TSK-009 | MAJOR | BACKLOG | Developer | 003,004,007,008 | Mini App, общий frontend, безопасная привязка, deep links | AC-19 |
 | TSK-010 | MAJOR | BACKLOG | Developer | 007,009 | PWA, install, public shell cache, offline state, sync/focus/poll, session cleanup | AC-20–22 |
 | TSK-011 | CRITICAL | BACKLOG | QA + Lead | 005–010 | Сквозные, security и regression tests; независимое review | AC-23, AC-24 и все применимые AC |

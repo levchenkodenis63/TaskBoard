@@ -6,6 +6,7 @@ import { csrfProtection } from './middleware/csrf';
 import { registerAuthRoutes } from './routes/auth';
 import { registerProjectRoutes } from './routes/projects';
 import { registerTaskRoutes } from './routes/tasks';
+import { registerTelegramRoutes } from './routes/telegram';
 
 /**
  * Префиксы, которые всегда обслуживает Worker и которые не должны попадать
@@ -48,6 +49,9 @@ export function createApp(overrides: Partial<AppDependencies> = {}) {
   // CRUD задач и личных проектов (TSK-005).
   registerTaskRoutes(app, deps);
   registerProjectRoutes(app, deps);
+
+  // Telegram webhook: своя проверка секрета, до JSON 404 (TSK-008, API.md §4).
+  registerTelegramRoutes(app, deps);
 
   // Незарегистрированные API/auth/telegram маршруты — JSON 404, не index.html.
   for (const prefix of WORKER_ONLY_PREFIXES) {
