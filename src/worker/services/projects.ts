@@ -82,6 +82,7 @@ export async function createProjectStatements(
   input: CreateProjectInput,
   nowSeconds: number,
   guard?: ProjectCreationGuard,
+  condition?: { readonly sql: string; readonly params: readonly unknown[] },
 ): Promise<{ statements: D1PreparedStatement[]; project: Project }> {
   const nowIso = iso(nowSeconds);
   const id = crypto.randomUUID();
@@ -96,31 +97,26 @@ export async function createProjectStatements(
     color = DEFAULT_PROJECT_COLORS[count % DEFAULT_PROJECT_COLORS.length] ?? DEFAULT_PROJECT_COLORS[0];
   }
 
-  const statement = guard
-    ? db
-        .prepare(
-          `INSERT INTO projects (id, user_id, name, name_key, color, version, created_at, updated_at)
-           SELECT ?, ?, ?, ?, ?, 1, ?, ?
-           WHERE EXISTS (SELECT 1 FROM tasks WHERE id = ? AND user_id = ? AND version = ?)`,
-        )
-        .bind(
-          id,
-          userId,
-          input.name,
-          input.nameKey,
-          color,
-          nowIso,
-          nowIso,
-          guard.taskId,
-          userId,
-          guard.version,
-        )
-    : db
-        .prepare(
-          `INSERT INTO projects (id, user_id, name, name_key, color, version, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
-        )
-        .bind(id, userId, input.name, input.nameKey, color, nowIso, nowIso);
+  // Вставка остаётся одной записью: условие версии задачи и условие вызывающей
+  // стороны (квота записи) проверяются в той же транзакции.
+  const whereParts: string[] = [];
+  const whereParams: unknown[] = [];
+  if (guard) {
+    whereParts.push('EXISTS (SELECT 1 FROM tasks WHERE id = ? AND user_id = ? AND version = ?)');
+    whereParams.push(guard.taskId, userId, guard.version);
+  }
+  if (condition) {
+    whereParts.push(`(${condition.sql})`);
+    whereParams.push(...condition.params);
+  }
+
+  const statement = db
+    .prepare(
+      `INSERT INTO projects (id, user_id, name, name_key, color, version, created_at, updated_at)
+       SELECT ?, ?, ?, ?, ?, 1, ?, ?
+       ${whereParts.length > 0 ? `WHERE ${whereParts.join(' AND ')}` : ''}`,
+    )
+    .bind(id, userId, input.name, input.nameKey, color, nowIso, nowIso, ...whereParams);
 
   return {
     statements: [statement],

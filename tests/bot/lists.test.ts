@@ -120,13 +120,15 @@ describe('BOT-03 — списки по статусам', () => {
 
     await click(bot, id, 'l:B7');
     const first = bot.lastSent()?.text ?? '';
-    expect(first).toContain('Показано 10 из 12');
-    expect(buttons(bot)).toContain('n:B7:10');
+    expect(first).toContain('На странице 10 из 12');
+    const next = keyboard(bot).find((button) => button.text === 'Дальше')?.callback_data;
+    expect(next).toBeDefined();
 
-    await click(bot, id, 'n:B7:10');
+    await click(bot, id, next ?? '');
     const second = bot.lastSent()?.text ?? '';
-    expect(second).toContain('Показано 12 из 12');
-    expect(buttons(bot)).not.toContain('n:B7:20');
+    expect(second).toContain('На странице 2 из 12');
+    expect(second).toContain('Это конец списка');
+    expect(keyboard(bot).some((button) => button.text === 'Дальше')).toBe(false);
 
     const keys = [...first.matchAll(/TSK-\d{3}/g), ...second.matchAll(/TSK-\d{3}/g)].map(
       (match) => match[0],
@@ -142,7 +144,7 @@ describe('BOT-03 — списки по статусам', () => {
     await click(bot, Number(user.telegramId), 'l:P7');
 
     expect(bot.lastSent()?.text).toContain(TEXTS.listEmpty);
-    expect(buttons(bot)).not.toContain('n:P7:10');
+    expect(keyboard(bot).some((button) => button.text === 'Дальше')).toBe(false);
   });
 });
 
@@ -235,5 +237,101 @@ describe('BOT-03 — пагинация большого списка', () => {
         expect(new TextEncoder().encode(button.callback_data).byteLength).toBeLessThanOrEqual(64);
       }
     }
+  });
+});
+
+/**
+ * Регрессия цикла 3: продолжение списка идёт по последней строке сортировки,
+ * поэтому прежний предел смещения 100 000 больше ничего не ограничивает.
+ * Проверяется страница сразу за этой границей и её конец.
+ */
+describe('BOT-03 — продолжение без предела смещения', () => {
+  const total = 100_005;
+
+  function seedBulk(bot: BotHarness, userId: string): void {
+    bot.sql(
+      `WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < ?)
+       INSERT INTO tasks (id, user_id, task_no, summary, description, status, priority, version,
+                          created_at, updated_at)
+       SELECT 'bulk-' || n, ?, n, 'Bulk ' || n, '', 'BACKLOG', 'NORMAL', 1,
+              '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
+       FROM seq`,
+      total,
+      userId,
+    );
+    bot.sql('UPDATE users SET next_task_no = ? WHERE id = ?', total + 1, userId);
+  }
+
+  /** Серверный токен продолжения: позиция после строки с указанным task_no. */
+  function seedCursor(bot: BotHarness, userId: string, token: string, taskNo: number): void {
+    const created = new Date(bot.now * 1000).toISOString();
+    const expires = new Date((bot.now + 600) * 1000).toISOString();
+    bot.sql(
+      `INSERT INTO bot_list_cursors
+         (token, user_id, status, period, priority, sort_at, task_no,
+          lower_bound, upper_bound, created_at, expires_at)
+       VALUES (?, ?, 'BACKLOG', '7d', 'NORMAL', '2026-01-01T00:00:00.000Z', ?, NULL, NULL, ?, ?)`,
+      token,
+      userId,
+      taskNo,
+      created,
+      expires,
+    );
+  }
+
+  it('продолжение работает на границе 100 000 и доходит до конца', async () => {
+    const bot = harness();
+    const user = bot.addUser({ id: 'user-a', telegramId: '500007000' });
+    const id = Number(user.telegramId);
+    seedBulk(bot, user.id);
+
+    const token = 'Kk'.repeat(11);
+    seedCursor(bot, user.id, token, 16);
+
+    await click(bot, id, `n:${token}`);
+    const page = bot.lastSent()?.text ?? '';
+    expect(page).toContain('BACKLOG · всего 100005');
+    expect(page).toContain('На странице 10 из 100005');
+    expect([...page.matchAll(/TSK-\d{3,}/g)].map((match) => match[0])).toEqual([
+      'TSK-015',
+      'TSK-014',
+      'TSK-013',
+      'TSK-012',
+      'TSK-011',
+      'TSK-010',
+      'TSK-009',
+      'TSK-008',
+      'TSK-007',
+      'TSK-006',
+    ]);
+
+    const next = keyboard(bot).find((button) => button.text === 'Дальше')?.callback_data;
+    expect(next).toBeDefined();
+    await click(bot, id, next ?? '');
+
+    const lastPage = bot.lastSent()?.text ?? '';
+    expect(lastPage).toContain('Это конец списка');
+    expect([...lastPage.matchAll(/TSK-\d{3,}/g)].map((match) => match[0])).toEqual([
+      'TSK-005',
+      'TSK-004',
+      'TSK-003',
+      'TSK-002',
+      'TSK-001',
+    ]);
+    expect(keyboard(bot).some((button) => button.text === 'Дальше')).toBe(false);
+  });
+
+  it('истёкший токен продолжения даёт понятный отказ', async () => {
+    const bot = harness();
+    const user = bot.addUser({ id: 'user-a', telegramId: '500007100' });
+    const id = Number(user.telegramId);
+    seedBulk(bot, user.id);
+    const token = 'Mm'.repeat(11);
+    seedCursor(bot, user.id, token, 100);
+
+    bot.now += 601;
+    await click(bot, id, `n:${token}`);
+
+    expect(bot.lastSent()?.text).toBe(TEXTS.expiredButton);
   });
 });

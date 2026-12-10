@@ -1,3 +1,4 @@
+import { randomToken } from '../auth/crypto';
 import { findUserByTelegramId } from '../auth/identity';
 import { parseCreateProjectInput } from '../../shared/projects';
 import { validateDescription, validateSummary } from '../../shared/validation';
@@ -10,6 +11,9 @@ import {
   listStatusPage,
   updateTaskBatch,
   type Period,
+  type StatusPageBounds,
+  type StatusPageCursor,
+  type WriteCondition,
 } from '../services/tasks';
 import {
   createProjectStatements,
@@ -19,8 +23,14 @@ import {
 } from '../services/projects';
 import type { TelegramApi } from './api';
 import { decodeCallback } from './callbacks';
+import { listCursorStatement, readListCursor } from './list-cursors';
 import type { ParsedCallback, ParsedMessage } from './parse';
-import { checkBotWriteLimit } from './rate-limit';
+import {
+  issueProjectActions,
+  projectActionDeleteStatement,
+  readProjectAction,
+} from './project-actions';
+import { createWriteGate, isWriteAllowed } from './rate-limit';
 import {
   botStateClearStatement,
   botStateStatement,
@@ -35,6 +45,7 @@ import {
   MENU_LIST,
   MENU_NEW,
   MENU_WIP,
+  PROJECT_PAGE_SIZE,
   TEXTS,
   boardKeyboard,
   cardKeyboard,
@@ -107,21 +118,45 @@ async function markProcessed(ctx: BotContext, updateId: string): Promise<boolean
   return result.ok;
 }
 
+interface GatedBatchBody<T> {
+  readonly statements: D1PreparedStatement[];
+  readonly resolve: (results: readonly D1Result[]) => Promise<T>;
+}
+
+type WriteOutcome<T> =
+  | { readonly status: 'duplicate' }
+  | { readonly status: 'rate_limited' }
+  | { readonly status: 'done'; readonly value: T };
+
 /**
- * Ограничение частоты записи на actor после проверки webhook (TSK-008).
- * Общий IP-лимит для доставок Telegram не применяется. false — запись не нужна.
+ * Мутация атомарно вместе с дедупликацией и учётом квоты (TSK-008).
+ * Повтор Update падает на UNIQUE `bot_updates` и откатывает весь batch, поэтому
+ * не создаёт второй записи и не расходует квоту. Если квота уже исчерпана,
+ * инкремент в той же транзакции не срабатывает, а условие записи не пропускает
+ * мутацию: Update отмечается обработанным, задача не меняется.
  */
-async function allowWrite(
+async function runGatedBatch<T>(
   ctx: BotContext,
   updateId: string,
   actorId: string,
-  chatId: number,
-): Promise<boolean> {
-  const limit = await checkBotWriteLimit(ctx.db, actorId, ctx.nowSeconds);
-  if (limit.ok) return true;
-  if (!(await markProcessed(ctx, updateId))) return false;
+  build: (
+    condition: WriteCondition,
+  ) => GatedBatchBody<T> | Promise<GatedBatchBody<T>>,
+): Promise<WriteOutcome<T>> {
+  const gate = await createWriteGate(ctx.db, actorId, ctx.nowSeconds);
+  const built = await build(gate.condition);
+  const batch = await runDedupedBatch(ctx.db, [
+    dedupeStatement(ctx.db, updateId, ctx.nowSeconds),
+    gate.statement,
+    ...built.statements,
+  ]);
+  if (!batch.ok) return { status: 'duplicate' };
+  if (!isWriteAllowed(batch.results, 1, gate.limit)) return { status: 'rate_limited' };
+  return { status: 'done', value: await built.resolve(batch.results.slice(2)) };
+}
+
+async function replyRateLimited(ctx: BotContext, chatId: number): Promise<void> {
   await reply(ctx, chatId, TEXTS.rateLimited, mainMenuKeyboard());
-  return false;
 }
 
 async function projectNameOf(ctx: BotContext, userId: string, task: Task): Promise<string | null> {
@@ -202,8 +237,7 @@ async function handleMessage(ctx: BotContext, message: ParsedMessage): Promise<v
   // Любое иное или истёкшее состояние не перехватывает текст: обычный ввод
   // снова создаёт задачу. Закрытие режима и создание — один batch с одной
   // отметкой `update_id`, поэтому конфликта дедупликации нет.
-  const extra = state ? [botStateClearStatement(ctx.db, userId)] : [];
-  await createTaskFromText(ctx, message, userId, text, extra);
+  await createTaskFromText(ctx, message, userId, text, state !== undefined);
 }
 
 async function handleCommand(
@@ -265,7 +299,7 @@ async function handleMenu(
       return;
     }
     case 'wip': {
-      await sendList(ctx, message.chatId, userId, message.updateId, 'IN_PROGRESS', DEFAULT_LIST_PERIOD, 0);
+      await sendList(ctx, message.chatId, userId, message.updateId, 'IN_PROGRESS', DEFAULT_LIST_PERIOD);
       return;
     }
     case 'board': {
@@ -275,6 +309,11 @@ async function handleMenu(
   }
 }
 
+/**
+ * Первая страница списка. Продолжение хранится на сервере: в кнопке «Дальше»
+ * уходит только токен, поэтому жёсткого предела смещения нет, а период DONE
+ * фиксируется на моменте расчёта первой страницы.
+ */
 async function sendList(
   ctx: BotContext,
   chatId: number,
@@ -282,16 +321,86 @@ async function sendList(
   updateId: string,
   status: Status,
   period: Period,
-  offset: number,
 ): Promise<void> {
-  if (!(await markProcessed(ctx, updateId))) return;
+  await renderListPage(ctx, chatId, userId, updateId, {
+    status,
+    period,
+    cursor: null,
+    bounds: null,
+  });
+}
+
+/** Следующая страница по серверному токену; истёкший токен — понятный отказ. */
+async function sendListPage(
+  ctx: BotContext,
+  chatId: number,
+  userId: string,
+  updateId: string,
+  token: string,
+): Promise<void> {
+  const stored = await readListCursor(ctx.db, token, userId, ctx.nowSeconds);
+  if (!stored) {
+    if (!(await markProcessed(ctx, updateId))) return;
+    await reply(ctx, chatId, TEXTS.expiredButton, statusListKeyboard());
+    return;
+  }
+  await renderListPage(ctx, chatId, userId, updateId, stored);
+}
+
+async function renderListPage(
+  ctx: BotContext,
+  chatId: number,
+  userId: string,
+  updateId: string,
+  context: {
+    readonly status: Status;
+    readonly period: Period;
+    readonly cursor: StatusPageCursor | null;
+    readonly bounds: StatusPageBounds | null;
+  },
+): Promise<void> {
   const page = await listStatusPage(
     ctx.db,
     userId,
-    { status, period, offset, limit: STATUS_PAGE_DEFAULT_LIMIT },
+    {
+      status: context.status,
+      period: context.period,
+      limit: STATUS_PAGE_DEFAULT_LIMIT,
+      cursor: context.cursor,
+      bounds: context.bounds,
+    },
     ctx.nowSeconds,
   );
-  await reply(ctx, chatId, listText(page, status, period), listKeyboard(page, status, period));
+
+  const statements: D1PreparedStatement[] = [
+    dedupeStatement(ctx.db, updateId, ctx.nowSeconds),
+  ];
+  let nextToken: string | null = null;
+  if (page.nextCursor) {
+    nextToken = randomToken(16);
+    statements.push(
+      listCursorStatement(
+        ctx.db,
+        nextToken,
+        userId,
+        {
+          status: context.status,
+          period: context.period,
+          cursor: page.nextCursor,
+          bounds: page.bounds,
+        },
+        ctx.nowSeconds,
+      ),
+    );
+  }
+  const batch = await runDedupedBatch(ctx.db, statements);
+  if (!batch.ok) return;
+  await reply(
+    ctx,
+    chatId,
+    listText(page, context.status, context.period),
+    listKeyboard(page, context.status, context.period, nextToken),
+  );
 }
 
 /**
@@ -304,7 +413,7 @@ async function createTaskFromText(
   message: ParsedMessage,
   userId: string,
   text: string,
-  extra: readonly D1PreparedStatement[] = [],
+  withStateClear = false,
 ): Promise<void> {
   const summary = validateSummary(text);
   if (!summary.ok) {
@@ -318,28 +427,37 @@ async function createTaskFromText(
     return;
   }
 
-  if (!(await allowWrite(ctx, message.updateId, message.actorId, message.chatId))) return;
+  const run = await runGatedBatch(ctx, message.updateId, message.actorId, (condition) => {
+    const create = createTaskBatch(
+      ctx.db,
+      userId,
+      {
+        summary: summary.value,
+        description: '',
+        status: 'BACKLOG',
+        priority: 'NORMAL',
+        projectId: null,
+      },
+      ctx.nowSeconds,
+      condition,
+    );
+    const statements = [...create.statements];
+    if (withStateClear) {
+      statements.push(botStateClearStatement(ctx.db, userId, condition));
+    }
+    return {
+      statements,
+      resolve: (results: readonly D1Result[]) =>
+        create.resolve(results.slice(0, create.statements.length)),
+    };
+  });
 
-  const operation = createTaskBatch(
-    ctx.db,
-    userId,
-    {
-      summary: summary.value,
-      description: '',
-      status: 'BACKLOG',
-      priority: 'NORMAL',
-      projectId: null,
-    },
-    ctx.nowSeconds,
-  );
-  const result = await runDedupedBatch(ctx.db, [
-    dedupeStatement(ctx.db, message.updateId, ctx.nowSeconds),
-    ...extra,
-    ...operation.statements,
-  ]);
-  if (!result.ok) return;
-
-  const created = await operation.resolve(result.results.slice(1 + extra.length));
+  if (run.status === 'duplicate') return;
+  if (run.status === 'rate_limited') {
+    await replyRateLimited(ctx, message.chatId);
+    return;
+  }
+  const created = run.value;
   if (!created.ok) {
     await reply(ctx, message.chatId, TEXTS.summaryRequired, mainMenuKeyboard());
     return;
@@ -354,7 +472,6 @@ async function applyFieldEdit(
   state: BotState,
   text: string,
 ): Promise<void> {
-  if (!(await allowWrite(ctx, message.updateId, message.actorId, message.chatId))) return;
   const isSummary = state.action === 'edit_summary';
   const validated = isSummary ? validateSummary(text) : validateDescription(text);
   if (!validated.ok) {
@@ -373,7 +490,8 @@ async function applyFieldEdit(
     return;
   }
 
-  if (state.version === null) {
+  const version = state.version;
+  if (version === null) {
     const cleared = await runDedupedBatch(ctx.db, [
       dedupeStatement(ctx.db, message.updateId, ctx.nowSeconds),
       botStateClearStatement(ctx.db, userId),
@@ -383,23 +501,28 @@ async function applyFieldEdit(
     return;
   }
 
-  const operation = updateTaskBatch(
-    ctx.db,
-    userId,
-    state.taskId,
-    isSummary
-      ? { version: state.version, summary: validated.value }
-      : { version: state.version, description: validated.value },
-    ctx.nowSeconds,
-  );
-  const result = await runDedupedBatch(ctx.db, [
-    dedupeStatement(ctx.db, message.updateId, ctx.nowSeconds),
-    ...operation.statements,
-    botStateClearStatement(ctx.db, userId),
-  ]);
-  if (!result.ok) return;
+  const run = await runGatedBatch(ctx, message.updateId, message.actorId, (condition) => {
+    const update = updateTaskBatch(
+      ctx.db,
+      userId,
+      state.taskId,
+      isSummary ? { version, summary: validated.value } : { version, description: validated.value },
+      ctx.nowSeconds,
+      condition,
+    );
+    return {
+      statements: [...update.statements, botStateClearStatement(ctx.db, userId, condition)],
+      resolve: (results: readonly D1Result[]) =>
+        update.resolve(results.slice(0, update.statements.length)),
+    };
+  });
 
-  const updated = await operation.resolve(result.results.slice(1, 2));
+  if (run.status === 'duplicate') return;
+  if (run.status === 'rate_limited') {
+    await replyRateLimited(ctx, message.chatId);
+    return;
+  }
+  const updated = run.value;
   if (!updated.ok) {
     if (updated.reason === 'not_found') {
       await reply(ctx, message.chatId, TEXTS.unavailable, mainMenuKeyboard());
@@ -419,14 +542,14 @@ async function createProjectForTask(
   state: BotState,
   text: string,
 ): Promise<void> {
-  if (!(await allowWrite(ctx, message.updateId, message.actorId, message.chatId))) return;
   const parsed = parseCreateProjectInput({ name: text });
   if (!parsed.ok) {
     if (!(await markProcessed(ctx, message.updateId))) return;
-    await reply(ctx, message.chatId, `${TEXTS.newProjectPrompt}`);
+    await reply(ctx, message.chatId, TEXTS.newProjectPrompt);
     return;
   }
-  if (state.version === null) {
+  const version = state.version;
+  if (version === null) {
     const cleared = await runDedupedBatch(ctx.db, [
       dedupeStatement(ctx.db, message.updateId, ctx.nowSeconds),
       botStateClearStatement(ctx.db, userId),
@@ -436,47 +559,66 @@ async function createProjectForTask(
     return;
   }
 
-  // Проект создаётся только если версия задачи всё ещё ожидаемая: тогда и
-  // назначение в том же batch гарантированно срабатывает, частичного создания нет.
-  const project = await createProjectStatements(ctx.db, userId, parsed.value, ctx.nowSeconds, {
-    taskId: state.taskId,
-    version: state.version,
-  });
-  const assignment = updateTaskBatch(
-    ctx.db,
-    userId,
-    state.taskId,
-    { version: state.version, projectId: project.project.id },
-    ctx.nowSeconds,
-  );
-
-  let batch: Awaited<ReturnType<typeof runDedupedBatch>>;
+  let run: WriteOutcome<Awaited<ReturnType<ReturnType<typeof updateTaskBatch>['resolve']>>>;
   try {
-    batch = await runDedupedBatch(ctx.db, [
-      dedupeStatement(ctx.db, message.updateId, ctx.nowSeconds),
-      ...project.statements,
-      ...assignment.statements,
-      botStateClearStatement(ctx.db, userId),
-    ]);
+    // Проект создаётся только при ожидаемой версии задачи: тогда назначение в
+    // том же batch гарантированно срабатывает и частичного создания не остаётся.
+    run = await runGatedBatch(ctx, message.updateId, message.actorId, async (condition) => {
+      const project = await createProjectStatements(
+        ctx.db,
+        userId,
+        parsed.value,
+        ctx.nowSeconds,
+        { taskId: state.taskId, version },
+        condition,
+      );
+      const assignment = updateTaskBatch(
+        ctx.db,
+        userId,
+        state.taskId,
+        { version, projectId: project.project.id },
+        ctx.nowSeconds,
+        condition,
+      );
+      return {
+        statements: [
+          ...project.statements,
+          ...assignment.statements,
+          botStateClearStatement(ctx.db, userId, condition),
+        ],
+        resolve: (results: readonly D1Result[]) =>
+          assignment.resolve(
+            results.slice(project.statements.length, project.statements.length + assignment.statements.length),
+          ),
+      };
+    });
   } catch (error) {
     if (!isProjectNameConflict(error)) throw error;
-    if (!(await markProcessed(ctx, message.updateId))) return;
-    const projects = await listProjects(ctx.db, userId);
-    await reply(
+    const task = await getTask(ctx.db, userId, state.taskId);
+    if (!task) {
+      if (!(await markProcessed(ctx, message.updateId))) return;
+      await reply(ctx, message.chatId, TEXTS.unavailable, mainMenuKeyboard());
+      return;
+    }
+    await sendProjectMenu(
       ctx,
       message.chatId,
+      userId,
+      message.updateId,
+      task,
+      0,
       TEXTS.projectNameConflict,
-      projectMenuKeyboard(projects, state.taskId, state.version, 0),
     );
     return;
   }
-  if (!batch.ok) return;
 
-  const projectCreated = batch.results[1]?.meta.changes ?? 0;
-  const updated = await assignment.resolve(
-    batch.results.slice(1 + project.statements.length, 2 + project.statements.length),
-  );
-  if (projectCreated === 0 || !updated.ok) {
+  if (run.status === 'duplicate') return;
+  if (run.status === 'rate_limited') {
+    await replyRateLimited(ctx, message.chatId);
+    return;
+  }
+  const updated = run.value;
+  if (!updated.ok) {
     await reply(ctx, message.chatId, TEXTS.stale);
     await sendCardById(ctx, message.chatId, userId, state.taskId);
     return;
@@ -509,19 +651,10 @@ async function handleCallback(ctx: BotContext, callback: ParsedCallback): Promis
         callback.updateId,
         action.status,
         action.period,
-        0,
       );
       break;
     case 'next':
-      await sendList(
-        ctx,
-        callback.chatId,
-        userId,
-        callback.updateId,
-        action.status,
-        action.period,
-        action.offset,
-      );
+      await sendListPage(ctx, callback.chatId, userId, callback.updateId, action.token);
       break;
     case 'card':
       if (!(await markProcessed(ctx, callback.updateId))) return;
@@ -553,26 +686,13 @@ async function handleCallback(ctx: BotContext, callback: ParsedCallback): Promis
       answer = await startFieldEdit(ctx, callback, userId, action.taskId, action.field);
       break;
     case 'assign':
-      answer = await assignProject(
-        ctx,
-        callback,
-        userId,
-        action.taskId,
-        action.projectId,
-        action.version,
-      );
+      answer = await assignProject(ctx, callback, userId, action.token);
       break;
     case 'clearProject':
-      answer = await assignProject(ctx, callback, userId, action.taskId, null, action.version);
+      answer = await assignProject(ctx, callback, userId, action.token);
       break;
     case 'newProject':
-      answer = await startProjectCreation(
-        ctx,
-        callback,
-        userId,
-        action.taskId,
-        action.version,
-      );
+      answer = await startProjectCreation(ctx, callback, userId, action.token);
       break;
   }
 
@@ -596,7 +716,6 @@ async function handleMenuCallback(
       callback.updateId,
       'IN_PROGRESS',
       DEFAULT_LIST_PERIOD,
-      0,
     );
     return undefined;
   }
@@ -646,10 +765,61 @@ async function showEditMenu(
 }
 
 /**
- * Меню проектов читается без записи состояния: контекст выбора живёт в самих
- * кнопках (задача + проект + версия), поэтому устаревшее меню задачи A не
- * изменит задачу B. Все проекты владельца доступны страницами по 10.
+ * Меню проектов: каждая кнопка получает серверный токен с владельцем, задачей,
+ * версией и сроком. Состояние выбора в bot_state не пишется, поэтому меню задачи
+ * A не влияет на задачу B, а кнопка истекает через 10 минут. Все проекты
+ * владельца доступны страницами по 10, и продолжение выдаётся только при
+ * реально существующей следующей странице.
  */
+async function sendProjectMenu(
+  ctx: BotContext,
+  chatId: number,
+  userId: string,
+  updateId: string,
+  task: Task,
+  offset: number,
+  notice?: string,
+): Promise<'ok' | 'duplicate' | 'expired'> {
+  const projects = await listProjects(ctx.db, userId);
+  if (offset > 0 && offset >= projects.length) {
+    if (!(await markProcessed(ctx, updateId))) return 'duplicate';
+    return 'expired';
+  }
+
+  const pageProjects = projects.slice(offset, offset + PROJECT_PAGE_SIZE);
+  const issued = issueProjectActions(ctx.db, {
+    userId,
+    taskId: task.id,
+    version: task.version,
+    projectIds: pageProjects.map((project) => project.id),
+    nowSeconds: ctx.nowSeconds,
+  });
+
+  const batch = await runDedupedBatch(ctx.db, [
+    dedupeStatement(ctx.db, updateId, ctx.nowSeconds),
+    ...issued.statements,
+  ]);
+  if (!batch.ok) return 'duplicate';
+
+  await reply(
+    ctx,
+    chatId,
+    notice ?? targetProjectMenuText(projects.length, offset),
+    projectMenuKeyboard({
+      taskId: task.id,
+      items: pageProjects.map((project, index) => ({
+        name: project.name,
+        token: issued.assignTokens[index] ?? '',
+      })),
+      clearToken: issued.clearToken,
+      createToken: issued.createToken,
+      offset,
+      total: projects.length,
+    }),
+  );
+  return 'ok';
+}
+
 async function showProjectMenu(
   ctx: BotContext,
   callback: ParsedCallback,
@@ -657,23 +827,22 @@ async function showProjectMenu(
   taskId: string,
   offset: number,
 ): Promise<string | null | undefined> {
-  if (!(await markProcessed(ctx, callback.updateId))) return null;
   const task = await getTask(ctx.db, userId, taskId);
   if (!task) {
+    if (!(await markProcessed(ctx, callback.updateId))) return null;
     await reply(ctx, callback.chatId, TEXTS.unavailable, statusListKeyboard());
     return TEXTS.unavailable;
   }
-  const projects = await listProjects(ctx.db, userId);
-  if (offset > 0 && offset >= projects.length) {
-    return TEXTS.expiredButton;
-  }
-  await reply(
+  const outcome = await sendProjectMenu(
     ctx,
     callback.chatId,
-    targetProjectMenuText(projects.length, offset),
-    projectMenuKeyboard(projects, task.id, task.version, offset),
+    userId,
+    callback.updateId,
+    task,
+    offset,
   );
-  return undefined;
+  if (outcome === 'duplicate') return null;
+  return outcome === 'expired' ? TEXTS.expiredButton : undefined;
 }
 
 async function startFieldEdit(
@@ -683,7 +852,6 @@ async function startFieldEdit(
   taskId: string,
   field: 'summary' | 'description',
 ): Promise<string | null | undefined> {
-  if (!(await allowWrite(ctx, callback.updateId, callback.actorId, callback.chatId))) return null;
   const task = await getTask(ctx.db, userId, taskId);
   if (!task) {
     if (!(await markProcessed(ctx, callback.updateId))) return undefined;
@@ -716,22 +884,27 @@ async function startProjectCreation(
   ctx: BotContext,
   callback: ParsedCallback,
   userId: string,
-  taskId: string,
-  version: number,
+  token: string,
 ): Promise<string | null | undefined> {
-  if (!(await allowWrite(ctx, callback.updateId, callback.actorId, callback.chatId))) return null;
+  const action = await readProjectAction(ctx.db, token, userId, ctx.nowSeconds);
+  if (!action || action.action !== 'create') {
+    if (!(await markProcessed(ctx, callback.updateId))) return null;
+    return TEXTS.expiredButton;
+  }
 
-  const task = await getTask(ctx.db, userId, taskId);
+  const task = await getTask(ctx.db, userId, action.taskId);
   if (!task) {
+    if (!(await markProcessed(ctx, callback.updateId))) return null;
     await reply(ctx, callback.chatId, TEXTS.unavailable, statusListKeyboard());
     return TEXTS.unavailable;
   }
-  if (task.version !== version) {
-    await sendCardById(ctx, callback.chatId, userId, taskId);
+  if (task.version !== action.version) {
+    if (!(await markProcessed(ctx, callback.updateId))) return null;
+    await sendCardById(ctx, callback.chatId, userId, task.id);
     return TEXTS.stale;
   }
 
-  const result = await runDedupedBatch(ctx.db, [
+  const batch = await runDedupedBatch(ctx.db, [
     dedupeStatement(ctx.db, callback.updateId, ctx.nowSeconds),
     botStateStatement(
       ctx.db,
@@ -739,67 +912,89 @@ async function startProjectCreation(
       { action: 'new_project', taskId: task.id, version: task.version },
       ctx.nowSeconds,
     ),
+    projectActionDeleteStatement(ctx.db, token),
   ]);
-  if (!result.ok) return null;
+  if (!batch.ok) return null;
   await reply(ctx, callback.chatId, TEXTS.newProjectPrompt);
   return undefined;
 }
 
 /**
- * Назначение, снятие и создание проекта привязаны к задаче и ожидаемой версии
- * из кнопки (BOT-04): условие `owner/version` действует в самой записи, поэтому
- * устаревшая кнопка не перезаписывает задачу, изменённую в Web.
+ * Назначение и снятие проекта по серверному токену кнопки (BOT-04): владелец,
+ * задача, действие, проект и ожидаемая версия проверяются до записи, срок
+ * действия токена — тоже. Условие `owner/version` действует в самой записи,
+ * поэтому устаревшая или чужая кнопка не перезаписывает задачу.
  */
 async function assignProject(
   ctx: BotContext,
   callback: ParsedCallback,
   userId: string,
-  taskId: string,
-  projectId: string | null,
-  version: number,
+  token: string,
 ): Promise<string | null | undefined> {
-  if (!(await allowWrite(ctx, callback.updateId, callback.actorId, callback.chatId))) return null;
+  const action = await readProjectAction(ctx.db, token, userId, ctx.nowSeconds);
+  if (!action || (action.action !== 'assign' && action.action !== 'clear')) {
+    if (!(await markProcessed(ctx, callback.updateId))) return null;
+    return TEXTS.expiredButton;
+  }
 
-  const task = await getTask(ctx.db, userId, taskId);
+  const task = await getTask(ctx.db, userId, action.taskId);
   if (!task) {
+    if (!(await markProcessed(ctx, callback.updateId))) return null;
     await reply(ctx, callback.chatId, TEXTS.unavailable, statusListKeyboard());
     return TEXTS.unavailable;
   }
-  if (task.version !== version) {
-    await sendCardById(ctx, callback.chatId, userId, taskId);
+  if (task.version !== action.version) {
+    if (!(await markProcessed(ctx, callback.updateId))) return null;
+    await sendCardById(ctx, callback.chatId, userId, task.id);
     return TEXTS.stale;
   }
 
-  if (projectId !== null) {
-    const project = await getProject(ctx.db, userId, projectId);
+  if (action.action === 'assign' && action.projectId !== null) {
+    const project = await getProject(ctx.db, userId, action.projectId);
     if (!project) {
-      const projects = await listProjects(ctx.db, userId);
-      await reply(
+      const outcome = await sendProjectMenu(
         ctx,
         callback.chatId,
+        userId,
+        callback.updateId,
+        task,
+        0,
         TEXTS.projectUnavailable,
-        projectMenuKeyboard(projects, task.id, task.version, 0),
       );
-      return TEXTS.projectUnavailable;
+      return outcome === 'duplicate' ? null : TEXTS.projectUnavailable;
     }
   }
 
-  const operation = updateTaskBatch(
-    ctx.db,
-    userId,
-    taskId,
-    { version, projectId },
-    ctx.nowSeconds,
-  );
-  const result = await runDedupedBatch(ctx.db, [
-    dedupeStatement(ctx.db, callback.updateId, ctx.nowSeconds),
-    ...operation.statements,
-  ]);
-  if (!result.ok) return null;
+  const run = await runGatedBatch(ctx, callback.updateId, callback.actorId, (condition) => {
+    const update = updateTaskBatch(
+      ctx.db,
+      userId,
+      action.taskId,
+      {
+        version: action.version,
+        projectId: action.action === 'assign' ? action.projectId : null,
+      },
+      ctx.nowSeconds,
+      condition,
+    );
+    return {
+      statements: [
+        ...update.statements,
+        projectActionDeleteStatement(ctx.db, token, condition),
+      ],
+      resolve: (results: readonly D1Result[]) =>
+        update.resolve(results.slice(0, update.statements.length)),
+    };
+  });
 
-  const updated = await operation.resolve(result.results.slice(1));
+  if (run.status === 'duplicate') return null;
+  if (run.status === 'rate_limited') {
+    await replyRateLimited(ctx, callback.chatId);
+    return null;
+  }
+  const updated = run.value;
   if (!updated.ok) {
-    await sendCardById(ctx, callback.chatId, userId, taskId);
+    await sendCardById(ctx, callback.chatId, userId, action.taskId);
     return updated.reason === 'not_found' ? TEXTS.unavailable : TEXTS.stale;
   }
   await sendCard(ctx, callback.chatId, userId, updated.task);
@@ -835,15 +1030,21 @@ async function applyTaskMutation(
   taskId: string,
   input: { version: number; status?: Status; priority?: Priority },
 ): Promise<string | null | undefined> {
-  if (!(await allowWrite(ctx, callback.updateId, callback.actorId, callback.chatId))) return null;
-  const operation = updateTaskBatch(ctx.db, userId, taskId, input, ctx.nowSeconds);
-  const result = await runDedupedBatch(ctx.db, [
-    dedupeStatement(ctx.db, callback.updateId, ctx.nowSeconds),
-    ...operation.statements,
-  ]);
-  if (!result.ok) return null;
+  const run = await runGatedBatch(ctx, callback.updateId, callback.actorId, (condition) => {
+    const update = updateTaskBatch(ctx.db, userId, taskId, input, ctx.nowSeconds, condition);
+    return {
+      statements: update.statements,
+      resolve: (results: readonly D1Result[]) =>
+        update.resolve(results.slice(0, update.statements.length)),
+    };
+  });
 
-  const updated = await operation.resolve(result.results.slice(1));
+  if (run.status === 'duplicate') return null;
+  if (run.status === 'rate_limited') {
+    await replyRateLimited(ctx, callback.chatId);
+    return null;
+  }
+  const updated = run.value;
   if (!updated.ok) {
     // Устаревшая кнопка не перезаписывает задачу: показываем актуальное состояние.
     const shown = await sendCardById(ctx, callback.chatId, userId, taskId);

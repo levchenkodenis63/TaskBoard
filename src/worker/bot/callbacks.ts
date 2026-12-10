@@ -1,5 +1,5 @@
 import type { Priority, Status } from '../../shared/enums';
-import { STATUS_PAGE_MAX_OFFSET, type Period } from '../services/tasks';
+import type { Period } from '../services/tasks';
 import { base64UrlDecode, base64UrlEncode } from '../auth/crypto';
 
 /**
@@ -7,17 +7,20 @@ import { base64UrlDecode, base64UrlEncode } from '../auth/crypto';
  * короткими ASCII-кодами, а контекст владельца в payload отсутствует: владелец
  * всегда определяется сервером по проверенному `from.id`.
  *
- * Действия с проектами обязаны ссылаться на исходную задачу и её ожидаемую
- * версию (TSK-008, BOT-04): кнопка из старого меню задачи A не должна менять
- * задачу B. UUID сжимается до 16 байт base64url (22 символа), поэтому пара
- * «задача + проект» вместе с версией укладывается в 64 байта без хранения
- * состояния выбора в D1.
+ * Действия с проектами ссылаются на исходную задачу, ожидаемую версию и срок
+ * через серверный токен (TSK-008, BOT-04): кнопка из старого меню задачи A не
+ * меняет задачу B и истекает через 10 минут. Продолжение списка тоже
+ * адресуется токеном, поэтому жёсткого предела смещения нет.
  */
 
 export const MAX_CALLBACK_BYTES = 64;
 
-/** Максимальное смещение продолжения списка: совпадает с серверной выборкой. */
-export const MAX_LIST_OFFSET = STATUS_PAGE_MAX_OFFSET;
+/**
+ * Токен серверного контекста (продолжение списка, кнопка проекта): 16 случайных
+ * байт в base64url. В `callback_data` уходит только он, поэтому лимит 64 байта
+ * не зависит от длины фильтров и идентификаторов.
+ */
+export const TOKEN_PATTERN = /^[A-Za-z0-9_-]{22}$/;
 
 /** 16 байт UUID → 22 символа base64url без padding. */
 export const COMPACT_ID_LENGTH = 22;
@@ -50,7 +53,7 @@ export type CallbackField = keyof typeof FIELD_CODE;
 export type BotCallback =
   | { readonly kind: 'menu'; readonly action: 'new' | 'list' | 'wip' | 'back' }
   | { readonly kind: 'list'; readonly status: Status; readonly period: Period }
-  | { readonly kind: 'next'; readonly status: Status; readonly period: Period; readonly offset: number }
+  | { readonly kind: 'next'; readonly token: string }
   | { readonly kind: 'card'; readonly taskId: string }
   | { readonly kind: 'status'; readonly taskId: string; readonly status: Status; readonly version: number }
   | { readonly kind: 'priority'; readonly taskId: string; readonly priority: Priority; readonly version: number }
@@ -58,9 +61,9 @@ export type BotCallback =
   | { readonly kind: 'editMenu'; readonly taskId: string }
   | { readonly kind: 'editField'; readonly taskId: string; readonly field: CallbackField }
   | { readonly kind: 'projectMenu'; readonly taskId: string; readonly offset: number }
-  | { readonly kind: 'assign'; readonly taskId: string; readonly projectId: string; readonly version: number }
-  | { readonly kind: 'clearProject'; readonly taskId: string; readonly version: number }
-  | { readonly kind: 'newProject'; readonly taskId: string; readonly version: number };
+  | { readonly kind: 'assign'; readonly token: string }
+  | { readonly kind: 'clearProject'; readonly token: string }
+  | { readonly kind: 'newProject'; readonly token: string };
 
 const MENU_CODE: Readonly<Record<'new' | 'list' | 'wip' | 'back', string>> = {
   new: 'n',
@@ -130,7 +133,7 @@ export function encodeCallback(callback: BotCallback): string {
     case 'list':
       return `l:${STATUS_CODE[callback.status]}${PERIOD_CODE[callback.period]}`;
     case 'next':
-      return `n:${STATUS_CODE[callback.status]}${PERIOD_CODE[callback.period]}:${callback.offset}`;
+      return `n:${callback.token}`;
     case 'card':
       return `c:${callback.taskId}`;
     case 'status':
@@ -146,11 +149,11 @@ export function encodeCallback(callback: BotCallback): string {
     case 'projectMenu':
       return `j:${compactId(callback.taskId)}:${callback.offset}`;
     case 'assign':
-      return `a:${compactId(callback.taskId)}${compactId(callback.projectId)}:${callback.version}`;
+      return `a:${callback.token}`;
     case 'clearProject':
-      return `x:${compactId(callback.taskId)}:${callback.version}`;
+      return `x:${callback.token}`;
     case 'newProject':
-      return `y:${compactId(callback.taskId)}:${callback.version}`;
+      return `y:${callback.token}`;
   }
 }
 
@@ -172,14 +175,8 @@ export function decodeCallback(data: string): BotCallback | undefined {
       return status && period ? { kind: 'list', status, period } : undefined;
     }
     case 'n': {
-      if (parts.length !== 3 || first === undefined || second === undefined) return undefined;
-      if (first.length !== 2) return undefined;
-      const offset = readOffset(second, MAX_LIST_OFFSET);
-      if (offset === undefined) return undefined;
-      const status = reverse(STATUS_CODE, first.slice(0, 1));
-      const period = reverse(PERIOD_CODE, first.slice(1, 2));
-      if (!status || !period) return undefined;
-      return { kind: 'next', status, period, offset };
+      if (parts.length !== 2 || first === undefined || !TOKEN_PATTERN.test(first)) return undefined;
+      return { kind: 'next', token: first };
     }
     case 'c': {
       if (parts.length !== 2 || first === undefined || !isUuid(first)) return undefined;
@@ -222,30 +219,21 @@ export function decodeCallback(data: string): BotCallback | undefined {
     case 'j': {
       if (parts.length !== 3 || first === undefined || second === undefined) return undefined;
       const taskId = expandId(first);
-      const offset = readOffset(second, MAX_LIST_OFFSET);
+      const offset = readOffset(second, 999_999);
       if (!taskId || offset === undefined) return undefined;
       return { kind: 'projectMenu', taskId, offset };
     }
     case 'a': {
-      const version = readVersion(second);
-      if (parts.length !== 3 || first === undefined || version === undefined) return undefined;
-      if (first.length !== COMPACT_ID_LENGTH * 2) return undefined;
-      const taskId = expandId(first.slice(0, COMPACT_ID_LENGTH));
-      const projectId = expandId(first.slice(COMPACT_ID_LENGTH));
-      if (!taskId || !projectId) return undefined;
-      return { kind: 'assign', taskId, projectId, version };
+      if (parts.length !== 2 || first === undefined || !TOKEN_PATTERN.test(first)) return undefined;
+      return { kind: 'assign', token: first };
     }
     case 'x': {
-      const version = readVersion(second);
-      const taskId = first === undefined ? undefined : expandId(first);
-      if (parts.length !== 3 || !taskId || version === undefined) return undefined;
-      return { kind: 'clearProject', taskId, version };
+      if (parts.length !== 2 || first === undefined || !TOKEN_PATTERN.test(first)) return undefined;
+      return { kind: 'clearProject', token: first };
     }
     case 'y': {
-      const version = readVersion(second);
-      const taskId = first === undefined ? undefined : expandId(first);
-      if (parts.length !== 3 || !taskId || version === undefined) return undefined;
-      return { kind: 'newProject', taskId, version };
+      if (parts.length !== 2 || first === undefined || !TOKEN_PATTERN.test(first)) return undefined;
+      return { kind: 'newProject', token: first };
     }
     default:
       return undefined;

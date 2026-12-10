@@ -1,4 +1,5 @@
 import { bestEffortCleanup } from '../auth/best-effort';
+import { rateLimitCleanupStatement } from './rate-limit';
 
 /**
  * Техническое состояние бота в D1 (migrations/0006_bot_state.sql).
@@ -97,8 +98,20 @@ export function botStateStatement(
     );
 }
 
-export function botStateClearStatement(db: D1Database, userId: string): D1PreparedStatement {
-  return db.prepare('DELETE FROM bot_state WHERE user_id = ?').bind(userId);
+/**
+ * Закрытие режима. Необязательное условие позволяет связать его с записью,
+ * которая проверяет квоту в той же транзакции: при исчерпанном лимите режим
+ * остаётся, чтобы пользователь мог повторить ввод после окна.
+ */
+export function botStateClearStatement(
+  db: D1Database,
+  userId: string,
+  condition?: { readonly sql: string; readonly params: readonly unknown[] },
+): D1PreparedStatement {
+  const gate = condition ? ` AND (${condition.sql})` : '';
+  return db
+    .prepare(`DELETE FROM bot_state WHERE user_id = ?${gate}`)
+    .bind(userId, ...(condition?.params ?? []));
 }
 
 interface BotStateRow {
@@ -147,8 +160,9 @@ export async function readBotState(
 }
 
 /**
- * Малое удаление истёкших технических записей: старые отметки дедупликации и
- * истёкшие режимы. Ошибка уборки не отменяет уже зафиксированный результат.
+ * Малое удаление истёкших технических записей: старые отметки дедупликации,
+ * истёкшие режимы, кнопки проектов и продолжения списков. Ошибка уборки не
+ * отменяет уже зафиксированный результат.
  */
 export async function cleanupBotData(db: D1Database, nowSeconds: number): Promise<void> {
   const cutoff = isoFromSeconds(nowSeconds - BOT_UPDATE_RETENTION_SECONDS);
@@ -169,6 +183,21 @@ export async function cleanupBotData(db: D1Database, nowSeconds: number): Promis
            )`,
         )
         .bind(now, CLEANUP_LIMIT),
+      db
+        .prepare(
+          `DELETE FROM bot_project_actions WHERE token IN (
+             SELECT token FROM bot_project_actions WHERE expires_at <= ? LIMIT ?
+           )`,
+        )
+        .bind(now, CLEANUP_LIMIT),
+      db
+        .prepare(
+          `DELETE FROM bot_list_cursors WHERE token IN (
+             SELECT token FROM bot_list_cursors WHERE expires_at <= ? LIMIT ?
+           )`,
+        )
+        .bind(now, CLEANUP_LIMIT),
+      rateLimitCleanupStatement(db, nowSeconds),
     ]),
   );
 }

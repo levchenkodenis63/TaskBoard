@@ -90,6 +90,17 @@ export type DeleteTaskResult =
   | { ok: false; reason: 'not_found' | 'version_conflict' };
 
 /**
+ * Дополнительное условие записи, которое вычисляется в той же транзакции, что и
+ * сама запись: так вызывающая сторона (бот) связывает дедупликацию Update,
+ * учёт квоты и допустимую мутацию атомарно, без предварительного SELECT.
+ * `sql` подставляется как `AND (sql)` в WHERE записи.
+ */
+export interface WriteCondition {
+  readonly sql: string;
+  readonly params: readonly unknown[];
+}
+
+/**
  * Операция записи, подготовленная для составного `D1.batch()`.
  * `statements` можно объединить с другими записями в одной транзакции (так
  * TSK-008 связывает дедупликацию Update с изменением задачи), а `resolve`
@@ -730,6 +741,7 @@ export function createTaskBatch(
   userId: string,
   input: CreateTaskInput,
   nowSeconds: number,
+  condition?: WriteCondition,
 ): BatchedOperation<CreateTaskResult> {
   const nowIso = iso(nowSeconds);
   const id = crypto.randomUUID();
@@ -745,6 +757,7 @@ export function createTaskBatch(
          FROM users u
          WHERE u.id = ?
            AND (? IS NULL OR EXISTS (SELECT 1 FROM projects p WHERE p.id = ? AND p.user_id = ?))
+           ${condition ? `AND (${condition.sql})` : ''}
          RETURNING task_no`,
       )
       .bind(
@@ -762,6 +775,7 @@ export function createTaskBatch(
         input.projectId,
         input.projectId,
         userId,
+        ...(condition?.params ?? []),
       ),
     db
       .prepare(
@@ -819,6 +833,7 @@ export function updateTaskBatch(
   taskId: string,
   input: UpdateTaskInput,
   nowSeconds: number,
+  condition?: WriteCondition,
 ): BatchedOperation<UpdateTaskResult> {
   const nowIso = iso(nowSeconds);
   const sets: string[] = [];
@@ -866,11 +881,12 @@ export function updateTaskBatch(
     db
       .prepare(
         `UPDATE tasks SET ${sets.join(', ')} WHERE id = ? AND user_id = ? AND version = ? ${projectCheck}
+           ${condition ? `AND (${condition.sql})` : ''}
          RETURNING id, task_no AS taskNo, summary, description, status, priority,
                    project_id AS projectId, completed_at AS completedAt, version,
                    created_at AS createdAt, updated_at AS updatedAt`,
       )
-      .bind(...params),
+      .bind(...params, ...(condition?.params ?? [])),
   ];
 
   return {
@@ -925,16 +941,32 @@ export async function deleteTask(
 
 /**
  * Ограниченная порция задач одного статуса для списков Telegram-бота
- * (TSK-008, API.md §4). Использует ту же модель порядка и те же границы
- * периода, что и доска: статус, приоритет, затем время (для DONE —
- * completedAt) и task_no. Страница читается одним LIMIT/OFFSET, вся доска
- * в память не поднимается.
+ * (TSK-008, API.md §4). Порядок — как у доски: приоритет, затем время (для DONE —
+ * completedAt) и task_no. Продолжение — по последней строке сортировки (keyset),
+ * а не по смещению: жёсткого предела страниц нет, строки не повторяются и не
+ * теряются при стабильных данных.
  */
+export interface StatusPageCursor {
+  readonly priority: Priority;
+  /** Нормализованное время сортировки последней показанной строки. */
+  readonly sortAt: string;
+  readonly taskNo: number;
+}
+
+/** Границы периода DONE фиксируются на первой странице (момент расчёта). */
+export interface StatusPageBounds {
+  readonly lower: string | null;
+  readonly upper: string | null;
+}
+
 export interface StatusPageQuery {
   readonly status: Status;
   readonly period: Period;
-  readonly offset: number;
   readonly limit: number;
+  /** Продолжение после указанной строки; null/undefined — первая страница. */
+  readonly cursor?: StatusPageCursor | null;
+  /** Границы периода из первой страницы; без них считаются от текущего момента. */
+  readonly bounds?: StatusPageBounds | null;
 }
 
 export interface StatusPage {
@@ -943,16 +975,30 @@ export interface StatusPage {
   readonly total: number;
   /** DONE вне выбранного периода: столько задач скрыто. */
   readonly hiddenDone: number;
-  readonly offset: number;
-  /** Следующее смещение либо null, если страница последняя. */
-  readonly nextOffset: number | null;
+  /** Границы периода, использованные для этой страницы. */
+  readonly bounds: StatusPageBounds;
+  /** Строка, после которой продолжается список, либо null в конце. */
+  readonly nextCursor: StatusPageCursor | null;
 }
 
 export const STATUS_PAGE_DEFAULT_LIMIT = 10;
-/** Верхняя граница смещения: страницы читаются одним LIMIT/OFFSET. */
-export const STATUS_PAGE_MAX_OFFSET = 100_000;
 
 const STATUS_PAGE_ORDER = `${PRIORITY_RANK_SQL} ASC, ${SORT_NORM_SQL} DESC, t.task_no DESC`;
+
+function keysetSql(cursor: StatusPageCursor | null | undefined): string {
+  if (!cursor) return '';
+  return ` AND (
+    ${PRIORITY_RANK_SQL} > ?
+    OR (${PRIORITY_RANK_SQL} = ? AND ${SORT_NORM_SQL} < ?)
+    OR (${PRIORITY_RANK_SQL} = ? AND ${SORT_NORM_SQL} = ? AND t.task_no < ?)
+  )`;
+}
+
+function keysetParams(cursor: StatusPageCursor | null | undefined): unknown[] {
+  if (!cursor) return [];
+  const rank = PRIORITY_ORDER[cursor.priority];
+  return [rank, rank, cursor.sortAt, rank, cursor.sortAt, cursor.taskNo];
+}
 
 export async function listStatusPage(
   db: D1Database,
@@ -961,12 +1007,14 @@ export async function listStatusPage(
   nowSeconds: number,
 ): Promise<StatusPage> {
   const limit = Math.min(Math.max(query.limit, 1), 50);
-  const offset = Math.min(Math.max(query.offset, 0), STATUS_PAGE_MAX_OFFSET);
+  const bounds: StatusPageBounds =
+    query.status === 'DONE' && query.period !== 'all'
+      ? (query.bounds ?? periodBounds(query.period, 'UTC', nowSeconds))
+      : { lower: null, upper: null };
 
   const params: unknown[] = [userId, query.status];
   let periodSql = '';
   if (query.status === 'DONE' && query.period !== 'all') {
-    const bounds = periodBounds(query.period, 'UTC', nowSeconds);
     periodSql = ` AND ${COMPLETED_NORM} >= ? AND ${COMPLETED_NORM} <= ?`;
     params.push(bounds.lower, bounds.upper);
   }
@@ -976,28 +1024,38 @@ export async function listStatusPage(
       (SELECT COUNT(*) FROM tasks h WHERE h.user_id = ? AND h.status = 'DONE') AS doneAll
     FROM tasks t WHERE t.user_id = ? AND t.status = ?${periodSql}`;
 
+  // Читается на одну строку больше лимита: наличие продолжения видно по факту.
   const pageSql = `${PAGE_SELECT}
-    WHERE t.user_id = ? AND t.status = ?${periodSql}
+    WHERE t.user_id = ? AND t.status = ?${periodSql}${keysetSql(query.cursor)}
     ORDER BY ${STATUS_PAGE_ORDER}
-    LIMIT ? OFFSET ?`;
+    LIMIT ?`;
 
   const results = await db.batch([
     db.prepare(countSql).bind(userId, ...params),
-    db.prepare(pageSql).bind(...params, limit, offset),
+    db.prepare(pageSql).bind(...params, ...keysetParams(query.cursor), limit + 1),
   ]);
 
   const counts = ((results[0]?.results ?? []) as Array<{ total: number; doneAll: number }>)[0];
   const total = counts?.total ?? 0;
   const doneAll = counts?.doneAll ?? 0;
   const rows = (results[1]?.results ?? []) as TaskRow[];
-  const tasks = rows.map(mapTask);
+  const hasMore = rows.length > limit;
+  const page = hasMore ? rows.slice(0, limit) : rows;
+  const last = page[page.length - 1];
 
   return {
-    tasks,
+    tasks: page.map(mapTask),
     total,
     hiddenDone:
       query.status === 'DONE' && query.period !== 'all' ? Math.max(0, doneAll - total) : 0,
-    offset,
-    nextOffset: offset + tasks.length < total && tasks.length > 0 ? offset + limit : null,
+    bounds,
+    nextCursor:
+      hasMore && last
+        ? {
+            priority: last.priority,
+            sortAt: sortTimeOf(last),
+            taskNo: last.taskNo,
+          }
+        : null,
   };
 }

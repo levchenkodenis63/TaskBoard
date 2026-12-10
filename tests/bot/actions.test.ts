@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { MAX_CALLBACK_BYTES, compactId } from '../../src/worker/bot/callbacks';
+import { PROJECT_ACTION_TTL_SECONDS } from '../../src/worker/bot/project-actions';
 import { TEXTS } from '../../src/worker/bot/view';
 import { projectNameKey } from '../../src/shared/projects';
 import {
@@ -319,10 +320,6 @@ function compact(taskId: string): string {
   return compactId(taskId);
 }
 
-function compactTaskAndProject(taskId: string, projectId: string): string {
-  return `${compactId(taskId)}${compactId(projectId)}`;
-}
-
 describe('BOT-04 — проекты в сценарии назначения', () => {
   async function withProject(
     bot: BotHarness,
@@ -415,19 +412,29 @@ describe('BOT-04 — проекты в сценарии назначения', (
     expect(bot.lastSent()?.text).toBe(TEXTS.projectNameConflict);
   });
 
-  it('чужой проект и удалённый проект не назначаются', async () => {
+  it('чужой токен и удалённый проект не назначаются', async () => {
     const bot = harness();
     const owner = bot.addUser({ id: 'user-a', telegramId: '500003030' });
     const stranger = bot.addUser({ id: 'user-b', telegramId: '500003031' });
     const id = Number(owner.telegramId);
     const task = await createTask(bot, id, 'Чужой проект');
     const own = await withProject(bot, owner.id, 'Свой');
-    const foreign = await withProject(bot, stranger.id, 'Чужой');
+    await withProject(bot, stranger.id, 'Чужой');
 
-    // Подмена payload: формат кнопки валиден, проект принадлежит другому владельцу.
-    await click(bot, id, `a:${compactTaskAndProject(task.id, foreign.id)}:1`);
+    // Токен выдан другому владельцу в его меню: чужой callback не даёт записи.
+    await createTask(bot, Number(stranger.telegramId), 'Задача B');
+    const strangerTaskId = (
+      bot.sql<{ id: string }>('SELECT id FROM tasks WHERE user_id = ?', stranger.id)[0] as {
+        id: string;
+      }
+    ).id;
+    await openProjectMenu(bot, Number(stranger.telegramId), strangerTaskId);
+    const foreignToken = projectButtonData(bot, 'Чужой');
+    await click(bot, id, foreignToken);
+
     expect(taskOf(bot, task.id)).toMatchObject({ project_id: null, version: 1 });
-    expect(bot.api.answers()).toContain(TEXTS.projectUnavailable);
+    expect(taskOf(bot, strangerTaskId)).toMatchObject({ project_id: null, version: 1 });
+    expect(bot.api.answers()).toContain(TEXTS.expiredButton);
 
     // Удалённый проект: кнопка осталась у пользователя, проект исчез.
     await openProjectMenu(bot, id, task.id);
@@ -529,6 +536,82 @@ describe('BOT-04 — проекты в сценарии назначения', (
     });
     expect(bot.api.sent().some((message) => message.text === TEXTS.stale)).toBe(true);
     expect(bot.count('bot_state')).toBe(0);
+  });
+
+  it('кнопки назначения, снятия и создания истекают через 10 минут', async () => {
+    const bot = harness();
+    const user = bot.addUser({ id: 'user-a', telegramId: '500003100' });
+    const id = Number(user.telegramId);
+    const task = await createTask(bot, id, 'Срок кнопки');
+    await withProject(bot, user.id, 'Planning');
+
+    await openProjectMenu(bot, id, task.id);
+    const assign = projectButtonData(bot, 'Planning');
+    const clear = buttonData(bot, 'Без проекта');
+    const create = buttonData(bot, 'Новый проект');
+
+    // Срок истёк, версия задачи не менялась.
+    bot.now += PROJECT_ACTION_TTL_SECONDS + 1;
+    bot.api.reset();
+
+    await click(bot, id, assign);
+    expect(bot.api.answers()).toEqual([TEXTS.expiredButton]);
+    await click(bot, id, clear);
+    expect(bot.api.answers().at(-1)).toBe(TEXTS.expiredButton);
+    await click(bot, id, create);
+    expect(bot.api.answers().at(-1)).toBe(TEXTS.expiredButton);
+
+    expect(taskOf(bot, task.id)).toMatchObject({ project_id: null, version: 1 });
+    expect(bot.count('bot_state')).toBe(0);
+    expect(bot.sql('SELECT COUNT(*) AS count FROM projects')).toEqual([{ count: 1 }]);
+  });
+
+  it('свежая кнопка работает до истечения срока', async () => {
+    const bot = harness();
+    const user = bot.addUser({ id: 'user-a', telegramId: '500003110' });
+    const id = Number(user.telegramId);
+    const task = await createTask(bot, id, 'Свежая кнопка');
+    const planning = await withProject(bot, user.id, 'Planning');
+
+    await openProjectMenu(bot, id, task.id);
+    const assign = projectButtonData(bot, 'Planning');
+    bot.now += PROJECT_ACTION_TTL_SECONDS - 5;
+    await click(bot, id, assign);
+
+    expect(taskOf(bot, task.id)).toMatchObject({ project_id: planning.id, version: 2 });
+    expect(bot.sql('SELECT COUNT(*) AS count FROM bot_project_actions WHERE token = ?', assign)).toEqual([
+      { count: 0 },
+    ]);
+  });
+
+  it('меню проектов не выдаёт недопустимое продолжение', async () => {
+    const bot = harness();
+    const user = bot.addUser({ id: 'user-a', telegramId: '500003120' });
+    const id = Number(user.telegramId);
+    const task = await createTask(bot, id, 'Навигация проектов');
+    for (let index = 1; index <= 25; index += 1) {
+      await withProject(bot, user.id, `Проект ${String(index).padStart(2, '0')}`);
+    }
+
+    await click(bot, id, `j:${compact(task.id)}:0`);
+    const visited: string[] = [];
+    for (;;) {
+      visited.push(bot.lastSent()?.text ?? '');
+      const next = buttonsOf(bot).find((button) => button.text === 'Дальше');
+      if (!next?.callback_data) break;
+      await click(bot, id, next.callback_data);
+      expect(bot.lastSent()?.text).toContain(TEXTS.projectChooser);
+    }
+
+    expect(visited).toHaveLength(3);
+    expect(visited[0]).toContain('Проекты 1–10 из 25');
+    expect(visited[2]).toContain('Проекты 21–25 из 25');
+
+    // «Назад» возвращает на предыдущую страницу без пустых ответов.
+    const back = buttonsOf(bot).find((button) => button.text === 'Назад');
+    expect(back?.callback_data).toBeDefined();
+    await click(bot, id, back?.callback_data ?? '');
+    expect(bot.lastSent()?.text).toContain('Проекты 11–20 из 25');
   });
 
   it('все callback_data кнопок проекта укладываются в 64 байта', async () => {

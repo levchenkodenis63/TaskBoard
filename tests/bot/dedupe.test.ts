@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import {
+  BOT_WRITE_MAX_ATTEMPTS,
+  BOT_WRITE_WINDOW_SECONDS,
+} from '../../src/worker/bot/rate-limit';
 import { BOT_UPDATE_RETENTION_SECONDS } from '../../src/worker/bot/store';
+import { TEXTS } from '../../src/worker/bot/view';
 import { createFailingDatabase } from '../support/d1';
 import {
   callbackUpdate,
@@ -224,5 +229,119 @@ describe('BOT-02 — сбои D1 и границы хранения', () => {
     expect(bot.sql('SELECT summary FROM tasks WHERE id = ?', taskId)).toEqual([{ summary: 'Первая' }]);
     expect(bot.count('bot_state')).toBe(0);
     expect(version).toBe(1);
+  });
+});
+
+/**
+ * Регрессия цикла 3: дедупликация, квота и мутация входят в один `D1.batch()`.
+ * Повторная доставка откатывает весь batch, поэтому не создаёт записи и не
+ * расходует квоту; откат по ошибке D1 тоже не тратит квоту.
+ */
+describe('BOT-02 — квота записи и повторы доставки', () => {
+  function quotaCount(bot: BotHarness): number {
+    const rows = bot.sql<{ count: number }>('SELECT count FROM auth_rate_limits');
+    return rows[0]?.count ?? 0;
+  }
+
+  it('последовательные дубли не расходуют квоту, новое сообщение расходует', async () => {
+    const bot = harness();
+    bot.addUser({ id: 'user-a', telegramId: '500006000' });
+    const id = 500006000;
+
+    for (let index = 0; index < BOT_WRITE_MAX_ATTEMPTS - 1; index += 1) {
+      await bot.webhook(
+        messageUpdate({ updateId: 400_000 + index, telegramId: id, text: `Задача ${index}` }),
+      );
+    }
+    const last = messageUpdate({ updateId: 400_999, telegramId: id, text: 'Последняя' });
+    await bot.webhook(last);
+    expect(bot.count('tasks')).toBe(BOT_WRITE_MAX_ATTEMPTS);
+    expect(quotaCount(bot)).toBe(BOT_WRITE_MAX_ATTEMPTS);
+
+    for (let repeat = 0; repeat < 5; repeat += 1) {
+      const response = await bot.webhook(last);
+      expect(response.status).toBe(200);
+    }
+    expect(bot.count('tasks')).toBe(BOT_WRITE_MAX_ATTEMPTS);
+    expect(quotaCount(bot)).toBe(BOT_WRITE_MAX_ATTEMPTS);
+
+    // Квота исчерпана записями, а не дублями: следующая новая запись отклоняется.
+    await bot.webhook(messageUpdate({ updateId: 401_000, telegramId: id, text: 'Сверх лимита' }));
+    expect(bot.count('tasks')).toBe(BOT_WRITE_MAX_ATTEMPTS);
+    expect(bot.lastSent()?.text).toBe(TEXTS.rateLimited);
+
+    // Новое окно снова доступно.
+    bot.now += BOT_WRITE_WINDOW_SECONDS;
+    await bot.webhook(messageUpdate({ updateId: 401_001, telegramId: id, text: 'После окна' }));
+    expect(bot.count('tasks')).toBe(BOT_WRITE_MAX_ATTEMPTS + 1);
+  });
+
+  it('параллельные дубли не расходуют квоту', async () => {
+    const bot = harness();
+    bot.addUser({ id: 'user-a', telegramId: '500006010' });
+    const id = 500006010;
+
+    for (let index = 0; index < BOT_WRITE_MAX_ATTEMPTS - 1; index += 1) {
+      await bot.webhook(
+        messageUpdate({ updateId: 410_000 + index, telegramId: id, text: `Задача ${index}` }),
+      );
+    }
+    const duplicated = messageUpdate({ updateId: 410_999, telegramId: id, text: 'Дубли' });
+
+    const responses = await Promise.all([
+      bot.webhook(duplicated),
+      bot.webhook(duplicated),
+      bot.webhook(duplicated),
+    ]);
+    expect(responses.map((response) => response.status)).toEqual([200, 200, 200]);
+    expect(bot.count('tasks')).toBe(BOT_WRITE_MAX_ATTEMPTS);
+    expect(quotaCount(bot)).toBe(BOT_WRITE_MAX_ATTEMPTS);
+  });
+
+  it('откат по ошибке D1 не тратит квоту и допускает повтор', async () => {
+    const bot = harness();
+    bot.addUser({ id: 'user-a', telegramId: '500006020' });
+    const update = messageUpdate({ updateId: 420_000, telegramId: 500006020, text: 'После отката' });
+
+    bot.env = { ...bot.env, DB: createFailingDatabase(bot.database.db, 'INSERT INTO tasks') };
+    const failed = await bot.webhook(update);
+    expect(failed.status).toBe(500);
+    expect(bot.count('tasks')).toBe(0);
+    expect(quotaCount(bot)).toBe(0);
+
+    bot.env = { ...bot.env, DB: bot.database.db };
+    const retried = await bot.webhook(update);
+    expect(retried.status).toBe(200);
+    expect(bot.count('tasks')).toBe(1);
+    expect(quotaCount(bot)).toBe(1);
+  });
+
+  it('мутации из кнопок тоже считаются и блокируются по квоте', async () => {
+    const bot = harness();
+    const user = bot.addUser({ id: 'user-a', telegramId: '500006030' });
+    const id = Number(user.telegramId);
+    await bot.webhook(messageUpdate({ telegramId: id, text: 'Квота кнопок' }));
+    const task = bot.sql<{ id: string }>('SELECT id FROM tasks')[0] as { id: string };
+
+    // Доводим квоту до предела, затем кнопка не применяется.
+    for (let index = 1; index < BOT_WRITE_MAX_ATTEMPTS; index += 1) {
+      await bot.webhook(
+        messageUpdate({ updateId: 430_000 + index, telegramId: id, text: `Задача ${index}` }),
+      );
+    }
+    bot.api.reset();
+    await bot.webhook(callbackUpdate({ telegramId: id, data: `s:P:${task.id}:1` }));
+
+    expect(bot.sql('SELECT status, version FROM tasks WHERE id = ?', task.id)).toEqual([
+      { status: 'BACKLOG', version: 1 },
+    ]);
+    expect(bot.lastSent()?.text).toBe(TEXTS.rateLimited);
+
+    // Новая страница окна: кнопка применяется, версия меняется один раз.
+    bot.now += BOT_WRITE_WINDOW_SECONDS;
+    await bot.webhook(callbackUpdate({ telegramId: id, data: `s:P:${task.id}:1` }));
+    expect(bot.sql('SELECT status, version FROM tasks WHERE id = ?', task.id)).toEqual([
+      { status: 'IN_PROGRESS', version: 2 },
+    ]);
   });
 });

@@ -1,4 +1,4 @@
-import type { Project, Task } from '../../shared/dto';
+import type { Task } from '../../shared/dto';
 import { PRIORITIES, type Priority, type Status } from '../../shared/enums';
 import type { Period, StatusPage } from '../services/tasks';
 import {
@@ -243,61 +243,60 @@ export function editMenuKeyboard(task: Task): InlineKeyboardMarkup {
 }
 
 /**
- * Меню проектов для конкретной задачи и её ожидаемой версии: каждая кнопка
- * несёт задачу, проект и версию, поэтому кнопка из старого меню не изменит
- * другую задачу. Доступны все личные проекты — страницами по 10.
+ * Меню проектов для конкретной задачи: каждая кнопка несёт серверный токен с
+ * владельцем, задачей, версией и сроком, поэтому кнопка из старого меню не
+ * изменит другую задачу и истекает. Доступны все личные проекты — страницами
+ * по 10, продолжение строится только при реально существующей странице.
  */
-export function projectMenuKeyboard(
-  projects: readonly Project[],
-  taskId: string,
-  version: number,
-  offset: number,
-): InlineKeyboardMarkup {
+export interface ProjectMenuEntries {
+  readonly taskId: string;
+  /** Проекты текущей страницы в порядке отображения. */
+  readonly items: ReadonlyArray<{ readonly name: string; readonly token: string }>;
+  readonly clearToken: string;
+  readonly createToken: string;
+  readonly offset: number;
+  readonly total: number;
+}
+
+export function projectMenuKeyboard(entries: ProjectMenuEntries): InlineKeyboardMarkup {
   const rows: Array<Array<{ text: string; callback_data: string }>> = [];
-  for (const project of projects.slice(offset, offset + PROJECT_PAGE_SIZE)) {
+  for (const item of entries.items) {
     rows.push([
       {
-        text: clampText(project.name, 48),
-        callback_data: encodeCallback({
-          kind: 'assign',
-          taskId,
-          projectId: project.id,
-          version,
-        }),
+        text: clampText(item.name, 48),
+        callback_data: encodeCallback({ kind: 'assign', token: item.token }),
       },
     ]);
   }
   rows.push([
-    { text: 'Без проекта', callback_data: encodeCallback({ kind: 'clearProject', taskId, version }) },
-    { text: 'Новый проект', callback_data: encodeCallback({ kind: 'newProject', taskId, version }) },
+    { text: 'Без проекта', callback_data: encodeCallback({ kind: 'clearProject', token: entries.clearToken }) },
+    { text: 'Новый проект', callback_data: encodeCallback({ kind: 'newProject', token: entries.createToken }) },
   ]);
 
   const navigation: Array<{ text: string; callback_data: string }> = [];
-  if (offset > 0) {
+  if (entries.offset > 0) {
     navigation.push({
       text: 'Назад',
       callback_data: encodeCallback({
         kind: 'projectMenu',
-        taskId,
-        offset: Math.max(0, offset - PROJECT_PAGE_SIZE),
+        taskId: entries.taskId,
+        offset: Math.max(0, entries.offset - PROJECT_PAGE_SIZE),
       }),
     });
   }
-  if (offset + PROJECT_PAGE_SIZE < projects.length) {
+  if (entries.offset + entries.items.length < entries.total) {
     navigation.push({
       text: 'Дальше',
       callback_data: encodeCallback({
         kind: 'projectMenu',
-        taskId,
-        offset: offset + PROJECT_PAGE_SIZE,
+        taskId: entries.taskId,
+        offset: entries.offset + PROJECT_PAGE_SIZE,
       }),
     });
   }
   if (navigation.length > 0) rows.push(navigation);
 
-  rows.push([
-    { text: 'К задаче', callback_data: encodeCallback({ kind: 'card', taskId }) },
-  ]);
+  rows.push([{ text: 'К задаче', callback_data: encodeCallback({ kind: 'card', taskId: entries.taskId }) }]);
   return { inline_keyboard: rows };
 }
 
@@ -340,14 +339,11 @@ export function listText(page: StatusPage, status: Status, period: Period): stri
     lines.push(`· ${task.key} — ${clampText(task.summary, MAX_LIST_SUMMARY)}`);
   }
 
-  const shown = page.offset + page.tasks.length;
-  lines.push('', `Показано ${shown} из ${page.total}`);
+  lines.push('', `На странице ${page.tasks.length} из ${page.total}`);
   if (status === 'DONE' && page.hiddenDone > 0) {
     lines.push(`Скрыто за пределами периода: ${page.hiddenDone}.`);
   }
-  if (page.nextOffset !== null) {
-    lines.push('Дальше — кнопка «Дальше».');
-  }
+  lines.push(page.nextCursor !== null ? 'Есть ещё — кнопка «Дальше».' : 'Это конец списка.');
   return clampText(lines.join('\n'));
 }
 
@@ -355,20 +351,12 @@ export function listKeyboard(
   page: StatusPage,
   status: Status,
   period: Period,
+  nextToken: string | null,
 ): InlineKeyboardMarkup {
   const rows: Array<Array<{ text: string; callback_data: string }>> = [];
-  if (page.nextOffset !== null) {
-    rows.push([
-      {
-        text: 'Дальше',
-        callback_data: encodeCallback({
-          kind: 'next',
-          status,
-          period,
-          offset: page.nextOffset,
-        }),
-      },
-    ]);
+  // Кнопка продолжения выдаётся только вместе с серверным токеном страницы.
+  if (page.nextCursor !== null && nextToken !== null) {
+    rows.push([{ text: 'Дальше', callback_data: encodeCallback({ kind: 'next', token: nextToken }) }]);
   }
   if (status === 'DONE') {
     const periods: Period[] = ['today', '7d', '30d', 'all'];
