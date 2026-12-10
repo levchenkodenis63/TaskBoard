@@ -17,6 +17,7 @@ import { ViewSettings } from './components/ViewSettings';
 import { BUTTON_BASE, FOCUS_RING } from './components/primitives';
 import { createNoticeTimers, shouldAutoDismissNotice } from './components/useNoticeTimeout';
 import { startSync } from './pwa/sync';
+import { createSessionChannel } from './pwa/session-channel';
 
 function browserStorage(): StorageLike | null {
   try {
@@ -142,9 +143,22 @@ function markRedirectAttempt(): void {
 
 /** Единственная точка входа SPA: сессия, доска, проекты и редакторы. */
 export function App() {
-  const controller = useMemo(
-    () => createBoardController({ client: createApiClient(), storage: browserStorage() }),
+  const sessionChannel = useMemo(
+    () =>
+      createSessionChannel({
+        storage: browserStorage(),
+        storageTarget: typeof window === 'undefined' ? null : window,
+      }),
     [],
+  );
+  const controller = useMemo(
+    () =>
+      createBoardController({
+        client: createApiClient(),
+        storage: browserStorage(),
+        notifySessionChange: () => sessionChannel.publish('logout'),
+      }),
+    [sessionChannel],
   );
   const state = useBoardState(controller);
   const width = useViewportWidth();
@@ -178,17 +192,36 @@ export function App() {
 
   // Синхронизация по событиям возврата (TSK-010): visibilitychange, focus,
   // pageshow из BFCache и online объединяются в один процесс обновления.
-  // Скрытая вкладка фоновых чтений не инициирует.
+  // Скрытая вкладка фоновых чтений не инициирует; потеря связи видна сразу.
   useEffect(
     () =>
       startSync({
-        refresh: () => void controller.refresh(),
+        // Возвращается фактическое обещание: координатор ждёт сетевые чтения.
+        refresh: () => controller.refresh(),
+        isBusy: () => controller.isRefreshing(),
         isVisible: () => document.visibilityState === 'visible',
         windowTarget: window,
         documentTarget: document,
+        onOffline: () => controller.markOffline(),
       }),
     [controller],
   );
+
+  // Смена сессии в соседней вкладке: приватный снимок скрывается сразу,
+  // текущая сессия перечитывается без данных прежнего пользователя.
+  useEffect(() => sessionChannel.subscribe(() => controller.invalidateSession()), [
+    sessionChannel,
+    controller,
+  ]);
+
+  // Возврат из BFCache: сессия подтверждается до показа прежнего снимка.
+  useEffect(() => {
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) void controller.revalidateSession();
+    };
+    window.addEventListener('pageshow', onPageShow);
+    return () => window.removeEventListener('pageshow', onPageShow);
+  }, [controller]);
 
   // Прямой переход по ссылке без сессии: один переход в существующий OIDC
   // с проверенным относительным return; повторно не перенаправляем.
@@ -306,6 +339,17 @@ export function App() {
         <button type="button" className={BUTTON_BASE} onClick={() => void controller.retrySession()}>
           Повторить
         </button>
+      </SessionFrame>
+    );
+  }
+
+  // Возврат из BFCache: до подтверждения сессии прежний снимок не показывается.
+  if (state.sessionCheck === 'pending') {
+    return (
+      <SessionFrame>
+        <p role="status" className="text-sm text-[var(--tb-muted)]">
+          Проверяем сессию…
+        </p>
       </SessionFrame>
     );
   }

@@ -6,9 +6,13 @@
  * подставляет в него версию и список файлов.
  */
 
+/**
+ * Канонические публичные URL оболочки. `/index.html` намеренно отсутствует:
+ * Cloudflare Static Assets перенаправляет его на `/`, а установка SW запрещает
+ * редиректы, поэтому ключ офлайн-оболочки — `/`.
+ */
 export const SHELL_PUBLIC_FILES = [
   '/',
-  '/index.html',
   '/manifest.webmanifest',
   '/icons/icon-192.png',
   '/icons/icon-512.png',
@@ -42,6 +46,26 @@ export function shellAssetUrls(fileNames: readonly string[]): string[] {
   return [...urls].sort();
 }
 
+/**
+ * Версия сборки оболочки: меняется при изменении любого её содержимого —
+ * SW-шаблона, HTML, manifest, иконок и имён собранных JS/CSS. Поэтому
+ * неудачная установка B пишет и удаляет только собственный кэш, а рабочий
+ * кэш A остаётся нетронутым. Хеш не криптографический: 64-битный FNV-1a.
+ */
+export function contentVersion(parts: readonly string[]): string {
+  let hash = 0xcbf29ce484222325n;
+  const prime = 0x100000001b3n;
+  const mask = 0xffffffffffffffffn;
+  for (const part of parts) {
+    // Разделитель исключает склейку соседних частей в одинаковую строку.
+    for (const char of `${part}\u0000`) {
+      hash ^= BigInt(char.codePointAt(0) ?? 0);
+      hash = (hash * prime) & mask;
+    }
+  }
+  return hash.toString(16).padStart(16, '0');
+}
+
 export interface ServiceWorkerBuild {
   /** Hex-хеш сборки: имя кэша и версия оболочки. */
   readonly version: string;
@@ -50,12 +74,28 @@ export interface ServiceWorkerBuild {
 }
 
 /**
+ * Версия публичной оболочки из содержимого сборки. `files` — содержимое
+ * публичных файлов (manifest, иконки), `template` — исходник SW.
+ */
+export function shellVersion(input: {
+  assets: readonly string[];
+  html: string;
+  template: string;
+  files: Readonly<Record<string, string>>;
+}): string {
+  const files = Object.keys(input.files)
+    .sort()
+    .map((name) => `${name}=${input.files[name] ?? ''}`);
+  return contentVersion([...input.assets, input.html, input.template, ...files]);
+}
+
+/**
  * Подстановка версии и allowlist в шаблон. Плейсхолдеры обязательны: сборка
  * не должна выпустить SW без версии или со старым набором файлов.
  */
 export function renderServiceWorker(template: string, build: ServiceWorkerBuild): string {
-  if (!/^[0-9a-f]{8,64}$/.test(build.version)) {
-    throw new Error('Версия service worker: ожидается hex-хеш сборки');
+  if (!/^[0-9a-f]{16}$/.test(build.version)) {
+    throw new Error('Версия service worker: ожидается 16 hex-символов сборки');
   }
   if (!template.includes(SW_VERSION_PLACEHOLDER)) {
     throw new Error('Шаблон service worker: нет плейсхолдера версии');

@@ -47,6 +47,10 @@ class FakeResponse {
     };
   }
 
+  async text(): Promise<string> {
+    return this.body;
+  }
+
   clone(): FakeResponse {
     return new FakeResponse(this.body, {
       status: this.status,
@@ -96,6 +100,10 @@ class FakeCaches {
     return [...this.stores.keys()];
   }
 
+  async has(name: string): Promise<boolean> {
+    return this.stores.has(name);
+  }
+
   async delete(name: string): Promise<boolean> {
     return this.stores.delete(name);
   }
@@ -123,6 +131,7 @@ interface ServiceWorkerOptions {
   version?: string;
   assets?: string[];
   files?: Record<string, ScriptedFile>;
+  bodies?: Record<string, string>;
   caches?: FakeCaches;
   offline?: boolean;
 }
@@ -157,7 +166,7 @@ function createServiceWorker(options: ServiceWorkerOptions = {}) {
     });
     if (options.offline) throw new TypeError('Failed to fetch');
     const file = files[url] ?? {};
-    return new FakeResponse(`body:${url}`, {
+    return new FakeResponse(options.bodies?.[url] ?? `body:${url}`, {
       status: file.status ?? 200,
       type: file.type ?? 'basic',
       redirected: file.redirected ?? false,
@@ -222,9 +231,13 @@ describe('PWA-02: установка версии оболочки', () => {
 
     const cached = [...(sw.caches.entries(sw.cacheName)?.keys() ?? [])].sort();
     expect(cached).toEqual([...ASSETS].sort());
+    expect(cached).toContain('/');
+    // /index.html Cloudflare перенаправляет на /: в предкэше его быть не может.
+    expect(cached).not.toContain('/index.html');
     expect(cached).not.toContain('/assets/index-aaaa.js.map');
     expect(cached.some((path) => path.includes('?'))).toBe(false);
     expect(sw.fetchCalls.map((call) => call.url).sort()).toEqual([...ASSETS].sort());
+    expect(sw.fetchCalls.map((call) => call.url)).not.toContain('/index.html');
     for (const call of sw.fetchCalls) {
       expect(call.credentials).toBe('omit');
       expect(call.cache).toBe('reload');
@@ -233,7 +246,7 @@ describe('PWA-02: установка версии оболочки', () => {
   });
 
   it('неполная установка B не активируется и сохраняет рабочую A', async () => {
-    const caches = new FakeCaches({ 'taskboard-shell-old': { '/index.html': 'shell-A' } });
+    const caches = new FakeCaches({ 'taskboard-shell-old': { '/': 'shell-A' } });
     const sw = createServiceWorker({
       caches,
       files: { '/assets/index-bbbb.css': { status: 500 } },
@@ -241,14 +254,26 @@ describe('PWA-02: установка версии оболочки', () => {
 
     await expect(sw.install()).rejects.toThrow();
     expect(await caches.keys()).toEqual(['taskboard-shell-old']);
-    expect(caches.entries('taskboard-shell-old')?.get('/index.html')?.body).toBe('shell-A');
+    expect(caches.entries('taskboard-shell-old')?.get('/')?.body).toBe('shell-A');
     expect(caches.entries(sw.cacheName)).toBeUndefined();
+  });
+
+  it('существующая готовая версия переиспользуется и не удаляется при сбое', async () => {
+    // Версия адресуется содержимым: кэш с тем же ключом уже полный.
+    const caches = new FakeCaches({ 'taskboard-shell-0123456789abcdef': { '/': 'shell-A' } });
+    const sw = createServiceWorker({
+      caches,
+      files: { '/assets/index-bbbb.css': { status: 500 } },
+    });
+
+    await expect(sw.install()).resolves.toBeUndefined();
+    expect(caches.entries(sw.cacheName)?.get('/')?.body).toBe('shell-A');
   });
 
   it('отклоняет редирект, opaque-ответ и неверный тип содержимого', async () => {
     const cases: Array<{ files: Record<string, ScriptedFile> }> = [
-      { files: { '/index.html': { redirected: true } } },
-      { files: { '/index.html': { type: 'opaque' } } },
+      { files: { '/': { redirected: true } } },
+      { files: { '/': { type: 'opaque' } } },
       { files: { '/assets/index-aaaa.js': { contentType: 'text/html' } } },
     ];
     for (const testCase of cases) {
@@ -277,8 +302,8 @@ describe('PWA-02: установка версии оболочки', () => {
 describe('PWA-02/PWA-03: активация', () => {
   it('удаляет устаревшие кэши TaskBoard и сохраняет чужие', async () => {
     const caches = new FakeCaches({
-      'taskboard-shell-old': { '/index.html': 'shell-A' },
-      'third-party-app': { '/index.html': 'foreign' },
+      'taskboard-shell-old': { '/': 'shell-A' },
+      'third-party-app': { '/': 'foreign' },
     });
     const sw = createServiceWorker({ caches });
     await sw.install();
@@ -287,7 +312,7 @@ describe('PWA-02/PWA-03: активация', () => {
     expect([...(await caches.keys())].sort()).toEqual(
       ['taskboard-shell-0123456789abcdef', 'third-party-app'].sort(),
     );
-    expect(caches.entries('third-party-app')?.get('/index.html')?.body).toBe('foreign');
+    expect(caches.entries('third-party-app')?.get('/')?.body).toBe('foreign');
   });
 });
 
@@ -333,7 +358,7 @@ describe('PWA-02: правила fetch', () => {
     const warmed = createServiceWorker({ caches: online.caches, offline: true });
     const shell = warmed.dispatch({ url: taskUrl, mode: 'navigate' });
     expect(shell.handled).toBe(true);
-    expect((await shell.response)?.body).toBe('body:/index.html');
+    expect((await shell.response)?.body).toBe('body:/');
     expect([...(warmed.caches.entries(warmed.cacheName)?.keys() ?? [])]).not.toContain(taskPath);
   });
 
@@ -355,5 +380,58 @@ describe('PWA-02: правила fetch', () => {
     expect((await result.response)?.body).toBe('new-icon');
     // Ответ взят из кэша этой версии: сети не потребовалось.
     expect(sw.fetchCalls.length).toBe(callsBefore);
+  });
+});
+
+describe('PWA-03: неполная публикация B не ломает новый запуск', () => {
+  const taskUrl = `${ORIGIN}/tasks/0f8fad5b-d9cb-469f-a165-70867728950e`;
+  const htmlB = '<script type="module" src="/assets/index-new.js"></script>';
+
+  it('HTML B с отсутствующей зависимостью заменяется рабочей оболочкой A', async () => {
+    const sw = createServiceWorker({
+      bodies: { [taskUrl]: htmlB },
+      files: {
+        [taskUrl]: { contentType: 'text/html; charset=utf-8' },
+        '/assets/index-new.js': { status: 404 },
+      },
+    });
+    await sw.install();
+
+    const result = sw.dispatch({ url: taskUrl, mode: 'navigate' });
+    expect(result.handled).toBe(true);
+    const response = await result.response;
+    // A продолжает работать: отдан сохранённый публичный HTML, а не пустой экран B.
+    expect(response?.body).toBe('body:/');
+    expect(response?.status).toBe(200);
+  });
+
+  it('полный HTML B обслуживается, даже пока SW B не активирован', async () => {
+    const sw = createServiceWorker({
+      bodies: { [taskUrl]: htmlB },
+      files: {
+        [taskUrl]: { contentType: 'text/html; charset=utf-8' },
+        '/assets/index-new.js': { contentType: 'text/javascript; charset=utf-8' },
+      },
+    });
+    await sw.install();
+
+    const result = sw.dispatch({ url: taskUrl, mode: 'navigate' });
+    const response = await result.response;
+    expect(response?.body).toBe(htmlB);
+  });
+
+  it('HTML текущей сборки не требует дополнительных сетевых проверок', async () => {
+    const htmlA = '<script type="module" src="/assets/index-aaaa.js"></script>';
+    const sw = createServiceWorker({
+      bodies: { [taskUrl]: htmlA },
+      files: { [taskUrl]: { contentType: 'text/html; charset=utf-8' } },
+    });
+    await sw.install();
+    const before = sw.fetchCalls.length;
+
+    const result = sw.dispatch({ url: taskUrl, mode: 'navigate' });
+    await result.response;
+    // Навигация — единственный запрос: зависимости уже в кэше этой версии.
+    expect(sw.fetchCalls.length).toBe(before + 1);
   });
 });

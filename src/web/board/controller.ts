@@ -129,6 +129,11 @@ export interface BoardState {
   offline: boolean;
   /** Состояние связи устройства: статус для офлайн-старта и отказа записи. */
   connection: 'online' | 'offline';
+  /**
+   * Возврат из BFCache или смена сессии в другой вкладке: подтверждаем сессию
+   * до показа прежнего приватного снимка.
+   */
+  sessionCheck: 'idle' | 'pending';
   /** Выход очистил экран, но сервер его ещё не подтвердил. */
   logoutPending: boolean;
   logoutError: string | null;
@@ -182,6 +187,11 @@ export interface BoardControllerOptions {
   limit?: number;
   /** Доступность сети устройства; в тестах подменяется. */
   isOnline?: () => boolean;
+  /**
+   * Смена сессии затронула соседние вкладки (выход, другой пользователь).
+   * Уведомление не содержит данных; вкладки перечитывают сессию сами.
+   */
+  notifySessionChange?: () => void;
 }
 
 export interface BoardController {
@@ -192,6 +202,20 @@ export interface BoardController {
   logout(): Promise<void>;
   /** Повторяет неподтверждённый выход; вызывается только явным действием. */
   retryLogout(): Promise<void>;
+  /**
+   * Смена сессии в соседней вкладке: приватный снимок сразу скрывается,
+   * текущая сессия перечитывается без данных прежнего пользователя.
+   */
+  invalidateSession(): void;
+  /**
+   * Возврат из BFCache: подтвердить сессию до показа прежнего снимка.
+   * Сетевой сбой сохраняет последний подтверждённый контекст как офлайн-снимок.
+   */
+  revalidateSession(): Promise<void>;
+  /** Известная потеря связи: статус без сетевого чтения. */
+  markOffline(): void;
+  /** Идёт ли уже обновление: события возврата не должны терять повтор. */
+  isRefreshing(): boolean;
   refresh(): Promise<void>;
   /** Повторная сверка сохранённого фильтра проекта со списком своих проектов. */
   retryRestoredFilter(): Promise<void>;
@@ -310,6 +334,7 @@ function initialState(): BoardState {
     unknownWriteTaskId: null,
     offline: false,
     connection: 'online',
+    sessionCheck: 'idle',
     logoutPending: false,
     logoutError: null,
   };
@@ -390,6 +415,7 @@ class BoardControllerImpl implements BoardController {
   private readonly debounceMs: number;
   private readonly limit: number;
   private readonly isOnline: () => boolean;
+  private readonly notifySessionChange: (() => void) | null;
 
   private state: BoardState = initialState();
   private readonly listeners = new Set<(state: BoardState) => void>();
@@ -409,6 +435,11 @@ class BoardControllerImpl implements BoardController {
   /** Единый процесс обновления: повторные клики и события присоединяются. */
   private refreshInFlight: Promise<void> | null = null;
   /**
+   * Смена сессии в другой вкладке завершилась выходом: следующий возврат
+   * в приложение перечитывает сессию (в том числе вход другого пользователя).
+   */
+  private pendingSessionRecheck = false;
+  /**
    * Чтение задач (доска или история) запрошено до подтверждения сохранённого
    * фильтра. Запрос не отправляется, а выполняется после проверки списка.
    */
@@ -424,6 +455,7 @@ class BoardControllerImpl implements BoardController {
     this.debounceMs = options.debounceMs ?? DEFAULT_DEBOUNCE_MS;
     this.limit = options.limit ?? DEFAULT_PAGE_LIMIT;
     this.isOnline = options.isOnline ?? defaultIsOnline;
+    this.notifySessionChange = options.notifySessionChange ?? null;
   }
 
   getState = (): BoardState => this.state;
@@ -514,28 +546,8 @@ class BoardControllerImpl implements BoardController {
       }
       // Добавочная привязка запросов к подтверждённому пользователю:
       // cookie сменилась в соседней вкладке — сервер ответит 401, а не данными B.
-      this.client.setExpectedUser(userId);
-      const settings = loadUiSettings(this.storage, userId);
-      const restoredFilterPending = settings.projectFilter.kind === 'project';
-      this.setState({
-        session: 'ready',
-        sessionMessage: null,
-        userId,
-        settings,
-        filter: settings.projectFilter,
-        restoredFilterPending,
-        searchInput: '',
-        query: '',
-        connection: 'online',
-      });
-      if (restoredFilterPending) {
-        // Сохранённый UUID сначала сверяется со списком своих проектов, иначе
-        // доска могла бы запросить чужой или удалённый проект.
-        await this.verifyRestoredFilter(epoch);
-        return;
-      }
-      void this.loadProjects();
-      void this.loadBoard();
+      this.pendingSessionRecheck = false;
+      await this.applyConfirmedSession(userId, epoch);
     } catch (error) {
       if (epoch !== this.sessionEpoch) return;
       if (isApiError(error) && error.kind === 'unauthorized') {
@@ -550,6 +562,69 @@ class BoardControllerImpl implements BoardController {
           : errorMessage(error),
       );
       if (offline) this.setState({ connection: 'offline' });
+    }
+  }
+
+  /** Подтверждённый пользователь: общие настройки, фильтр и первые чтения. */
+  private async applyConfirmedSession(userId: string, epoch: number): Promise<void> {
+    this.client.setExpectedUser(userId);
+    const settings = loadUiSettings(this.storage, userId);
+    const restoredFilterPending = settings.projectFilter.kind === 'project';
+    this.setState({
+      session: 'ready',
+      sessionMessage: null,
+      userId,
+      settings,
+      filter: settings.projectFilter,
+      restoredFilterPending,
+      searchInput: '',
+      query: '',
+      connection: 'online',
+      sessionCheck: 'idle',
+    });
+    if (restoredFilterPending) {
+      // Сохранённый UUID сначала сверяется со списком своих проектов, иначе
+      // доска могла бы запросить чужой или удалённый проект.
+      await this.verifyRestoredFilter(epoch);
+      return;
+    }
+    void this.loadProjects();
+    void this.loadBoard();
+  }
+
+  /**
+   * Перечитать сессию после смены cookie в соседней вкладке или 401.
+   * Приватный снимок скрывается сразу, поколение сессии увеличивается, поэтому
+   * поздние 200/401 прежнего пользователя не применяются. `GET /me` определяет
+   * текущий контекст: вход (в том числе другой пользователь) или выход.
+   */
+  private async reopenSession(): Promise<void> {
+    if (this.state.session === 'loading' && this.sessionRetry) return;
+    const epoch = ++this.sessionEpoch;
+    this.cancelPendingSearch();
+    this.resetPrivateState('loading', null);
+    this.started = false;
+    this.pendingSessionRecheck = false;
+    try {
+      const me = await this.client.getMe();
+      if (epoch !== this.sessionEpoch) return;
+      const userId = me?.user?.id ?? '';
+      if (!userId) {
+        this.resetPrivateState('error', 'Сервер не вернул пользователя');
+        return;
+      }
+      await this.applyConfirmedSession(userId, epoch);
+    } catch (error) {
+      if (epoch !== this.sessionEpoch) return;
+      if (isApiError(error) && error.kind === 'unauthorized') {
+        // Cookie ещё не подтверждает пользователя. Одна повторная проверка
+        // по следующему возврату в приложение завершит смену контекста.
+        this.pendingSessionRecheck = true;
+        this.resetPrivateState('expired', 'Сессия истекла. Войдите снова.');
+        return;
+      }
+      this.pendingSessionRecheck = true;
+      this.resetPrivateState('error', errorMessage(error));
     }
   }
 
@@ -597,10 +672,13 @@ class BoardControllerImpl implements BoardController {
       if (epoch !== this.sessionEpoch) return;
       if (!this.state.logoutPending) return;
       this.setState({ logoutPending: false, logoutError: null });
+      // Соседние вкладки с общей cookie тоже скрывают приватный снимок.
+      this.notifySessionChange?.();
     } catch (error) {
       if (epoch !== this.sessionEpoch) return;
       if (isApiError(error) && error.kind === 'unauthorized') {
         this.setState({ logoutPending: false, logoutError: null });
+        this.notifySessionChange?.();
         return;
       }
       this.setState({
@@ -614,8 +692,61 @@ class BoardControllerImpl implements BoardController {
   private expireSession(): void {
     this.sessionEpoch += 1;
     this.cancelPendingSearch();
+    this.pendingSessionRecheck = true;
     this.resetPrivateState('expired', 'Сессия истекла. Войдите снова.');
+    this.notifySessionChange?.();
   }
+
+  /**
+   * Смена сессии в соседней вкладке. Приватный снимок скрывается сразу,
+   * поколение сессии увеличивается, поэтому поздние 200/401 прежнего
+   * пользователя не применяются и не меняют состояние нового контекста.
+   */
+  invalidateSession = (): void => {
+    if (this.state.session === 'anonymous' || this.state.session === 'loading') return;
+    void this.reopenSession();
+  };
+
+  /**
+   * Подтверждение сессии до показа прежнего снимка (возврат из BFCache).
+   * Ответ другого пользователя или 401 скрывает снимок и начинает чтение
+   * в новом контексте; сетевой сбой оставляет последний подтверждённый
+   * контекст как офлайн-снимок.
+   */
+  revalidateSession = async (): Promise<void> => {
+    if (this.state.session !== 'ready') return;
+    const epoch = this.sessionEpoch;
+    const expected = this.state.userId;
+    this.setState({ sessionCheck: 'pending' });
+    try {
+      const me = await this.client.getMe();
+      if (epoch !== this.sessionEpoch) return;
+      const userId = me?.user?.id ?? '';
+      if (!userId || (expected !== null && userId !== expected)) {
+        this.notifySessionChange?.();
+        await this.reopenSession();
+        return;
+      }
+      this.setState({ sessionCheck: 'idle', connection: 'online' });
+    } catch (error) {
+      if (epoch !== this.sessionEpoch) return;
+      if (isApiError(error) && (error.kind === 'unauthorized' || error.kind === 'forbidden')) {
+        // Cookie больше не подтверждает пользователя: снимок A не показывается.
+        this.notifySessionChange?.();
+        await this.reopenSession();
+        return;
+      }
+      this.setState({ sessionCheck: 'idle', connection: 'offline' });
+    }
+  };
+
+  /** Известная потеря связи: только статус, без сетевого чтения. */
+  markOffline = (): void => {
+    this.setState({ connection: 'offline' });
+  };
+
+  /** Идёт ли уже процесс обновления: событие во время него требует повтора. */
+  isRefreshing = (): boolean => this.refreshInFlight !== null;
 
   private resetPrivateState(session: SessionStatus, message: string | null): void {
     this.listSeq += 1;
@@ -651,6 +782,7 @@ class BoardControllerImpl implements BoardController {
       fetchedTasks: {},
       unknownWriteTaskId: null,
       offline: false,
+      sessionCheck: 'idle',
       logoutPending: false,
       logoutError: null,
     });
@@ -1840,7 +1972,11 @@ class BoardControllerImpl implements BoardController {
       await this.retrySession();
       return;
     }
-    if (this.state.session !== 'ready') return;
+    if (this.state.session !== 'ready') {
+      // Смена сессии в другой вкладке: следующий возврат сам перечитывает /me.
+      if (this.pendingSessionRecheck && online) await this.reopenSession();
+      return;
+    }
 
     const epoch = this.sessionEpoch;
     if (this.state.restoredFilterPending) {

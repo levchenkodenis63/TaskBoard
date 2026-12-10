@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { startSync, type SyncTarget } from '../../src/web/pwa/sync';
 import {
   createHarness,
   isBoardRequest,
@@ -11,6 +12,27 @@ import { flush, makeSnapshot, makeTask } from '../web/support/transport';
 /**
  * PWA-05/PWA-07: единый процесс обновления, граница сессии и офлайн-запись.
  */
+
+interface FakeTarget extends SyncTarget {
+  fire(type: string, event?: unknown): void;
+}
+
+function createTarget(): FakeTarget {
+  const listeners = new Map<string, Set<(event?: unknown) => void>>();
+  return {
+    addEventListener(type, listener) {
+      const set = listeners.get(type) ?? new Set();
+      set.add(listener);
+      listeners.set(type, set);
+    },
+    removeEventListener(type, listener) {
+      listeners.get(type)?.delete(listener);
+    },
+    fire(type, event) {
+      for (const listener of listeners.get(type) ?? []) listener(event);
+    },
+  };
+}
 
 describe('PWA-05: одно обновление на пачку событий', () => {
   it('параллельные refresh объединяются в одно чтение проектов и доски', async () => {
@@ -230,5 +252,184 @@ describe('PWA-04: офлайн и восстановление', () => {
     expect(state.board.error).toContain('Слишком много запросов');
     expect(state.board.tasks.map((item) => item.id)).toEqual(['task-1']);
     expect(state.board.counts.BACKLOG).toBe(1);
+  });
+});
+
+describe('PWA-07: смена сессии между вкладками', () => {
+  it('снимок A скрывается сразу, поздние 200/401 A не меняют контекст B', async () => {
+    const harness = createHarness();
+    await signIn(harness, { projects: [makeProject()], tasks: [makeTask({ id: 'task-a' })] });
+
+    const refresh = harness.controller.refresh();
+    const oldBoard = harness.transport.take(isBoardRequest);
+    const oldProjects = harness.transport.take((request) => request.path === '/api/v1/projects');
+
+    // Соседняя вкладка выполнила выход и вошла как B: общая cookie сменилась.
+    harness.controller.invalidateSession();
+    await flush();
+    expect(harness.state().board.tasks).toEqual([]);
+    expect(harness.state().projects).toEqual([]);
+    expect(harness.state().userId).toBeNull();
+
+    harness.transport.take((request) => request.path === '/api/v1/me').respond(200, {
+      user: { id: 'user-b' },
+    });
+    await flush();
+    harness.transport.take((request) => request.path === '/api/v1/projects').respond(200, {
+      projects: [],
+    });
+    harness.transport.take(isBoardRequest).respond(200, makeSnapshot([makeTask({ id: 'task-b' })]));
+    await flush();
+    expect(harness.state().userId).toBe('user-b');
+
+    // Задержанные ответы A приходят после смены сессии.
+    oldBoard.respond(200, makeSnapshot([makeTask({ id: 'task-a' })]));
+    oldProjects.respond(401, { error: { code: 'UNAUTHENTICATED', message: 'Сессия изменилась' } });
+    await refresh;
+    await flush();
+
+    const state = harness.state();
+    expect(state.session).toBe('ready');
+    expect(state.userId).toBe('user-b');
+    expect(state.board.tasks.map((task) => task.id)).toEqual(['task-b']);
+    expect(state.projects).toEqual([]);
+  });
+
+  it('возврат из BFCache подтверждает сессию до показа прежнего снимка', async () => {
+    const harness = createHarness();
+    await signIn(harness, { tasks: [makeTask({ id: 'task-a' })] });
+
+    const revalidate = harness.controller.revalidateSession();
+    expect(harness.state().sessionCheck).toBe('pending');
+
+    harness.transport.take((request) => request.path === '/api/v1/me').respond(200, {
+      user: { id: 'user-1' },
+    });
+    await revalidate;
+
+    expect(harness.state().sessionCheck).toBe('idle');
+    expect(harness.state().board.tasks.map((task) => task.id)).toEqual(['task-a']);
+  });
+
+  it('другой пользователь в cookie не показывает снимок A и читает контекст B', async () => {
+    const harness = createHarness();
+    await signIn(harness, { tasks: [makeTask({ id: 'task-a' })] });
+
+    const revalidate = harness.controller.revalidateSession();
+    // Ожидаемый пользователь A не совпал с cookie B: сервер отвечает 401.
+    harness.transport.take((request) => request.path === '/api/v1/me').respond(401, {
+      error: { code: 'UNAUTHENTICATED', message: 'Сессия изменилась' },
+    });
+    await flush();
+    // Снимок A скрыт сразу, до чтения нового контекста.
+    expect(harness.state().board.tasks).toEqual([]);
+
+    harness.transport.take((request) => request.path === '/api/v1/me').respond(200, {
+      user: { id: 'user-b' },
+    });
+    await revalidate;
+    await flush();
+    harness.transport.take((request) => request.path === '/api/v1/projects').respond(200, {
+      projects: [],
+    });
+    harness.transport.take(isBoardRequest).respond(200, makeSnapshot([makeTask({ id: 'task-b' })]));
+    await flush();
+
+    expect(harness.state().session).toBe('ready');
+    expect(harness.state().userId).toBe('user-b');
+    expect(harness.state().board.tasks.map((task) => task.id)).toEqual(['task-b']);
+  });
+
+  it('сетевой сбой подтверждения оставляет подтверждённый офлайн-снимок', async () => {
+    const harness = createHarness();
+    await signIn(harness, { tasks: [makeTask({ id: 'task-a' })] });
+
+    const revalidate = harness.controller.revalidateSession();
+    harness.transport.take((request) => request.path === '/api/v1/me').fail();
+    await revalidate;
+
+    expect(harness.state().sessionCheck).toBe('idle');
+    expect(harness.state().connection).toBe('offline');
+    expect(harness.state().board.tasks.map((task) => task.id)).toEqual(['task-a']);
+  });
+});
+
+describe('PWA-05: координатор ждёт фактическое обновление', () => {
+  it('один возврат даёт одно чтение, а online во время отказа — повтор', async () => {
+    const harness = createHarness();
+    await signIn(harness, { tasks: [makeTask({ id: 'task-1' })] });
+    const windowTarget = createTarget();
+    const documentTarget = createTarget();
+    const deferred: Array<() => void> = [];
+    startSync({
+      refresh: () => harness.controller.refresh(),
+      isVisible: () => true,
+      windowTarget,
+      documentTarget,
+      defer: (callback) => deferred.push(callback),
+    });
+
+    const before = harness.transport.requests.length;
+    windowTarget.fire('focus');
+    documentTarget.fire('visibilitychange');
+    windowTarget.fire('pageshow', { persisted: true });
+    while (deferred.length > 0) deferred.shift()?.();
+    await flush();
+
+    const firstBatch = harness.transport.requests.slice(before);
+    expect(firstBatch.filter(isBoardRequest)).toHaveLength(1);
+    expect(firstBatch.filter((request) => request.path === '/api/v1/projects')).toHaveLength(1);
+
+    // Сеть вернулась, пока первое чтение ещё выполнялось.
+    windowTarget.fire('online');
+    windowTarget.fire('focus');
+    while (deferred.length > 0) deferred.shift()?.();
+
+    // Первое чтение завершилось сетевым отказом.
+    harness.transport.take((request) => request.path === '/api/v1/projects').fail();
+    harness.transport.take(isBoardRequest).fail();
+    await flush();
+
+    // Координатор дождался запроса и запустил необходимое повторное чтение.
+    const repeatProjects = harness.transport.take(
+      (request) => request.path === '/api/v1/projects',
+    );
+    const repeatBoard = harness.transport.take(isBoardRequest);
+    repeatProjects.respond(200, { projects: [] });
+    repeatBoard.respond(200, makeSnapshot([makeTask({ id: 'task-1' })]));
+    await flush();
+
+    const boards = harness.transport.requests.slice(before).filter(isBoardRequest);
+    expect(boards).toHaveLength(2);
+    expect(harness.state().board.status).toBe('ready');
+    expect(harness.state().board.error).toBeNull();
+  });
+});
+
+describe('PWA-04: потеря связи по событию offline', () => {
+  it('статус обновляется сразу, без сетевого чтения', async () => {
+    const harness = createHarness();
+    await signIn(harness, { tasks: [makeTask({ id: 'task-1' })] });
+    const before = harness.transport.requests.length;
+
+    harness.controller.markOffline();
+
+    expect(harness.state().connection).toBe('offline');
+    expect(harness.state().board.tasks.map((task) => task.id)).toEqual(['task-1']);
+    expect(harness.transport.requests.length).toBe(before);
+  });
+
+  it('при известной потере связи отправка изменений блокируется', async () => {
+    let online = true;
+    const harness = createHarness({ isOnline: () => online });
+    await signIn(harness, { tasks: [makeTask({ id: 'task-1' })] });
+
+    online = false;
+    harness.controller.markOffline();
+    const result = await harness.controller.quickCreate('Не отправится');
+
+    expect(harness.state().connection).toBe('offline');
+    expect(result.status).toBe('error');
+    expect(harness.transport.requests.some((request) => request.method === 'POST')).toBe(false);
   });
 });

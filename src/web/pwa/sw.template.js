@@ -17,6 +17,8 @@ const SHELL_FILES = __TASKBOARD_SW_ASSETS__;
 const CACHE_PREFIX = 'taskboard-shell-';
 const CACHE_NAME = CACHE_PREFIX + BUILD;
 const SHELL = new Set(SHELL_FILES);
+/** Канонический URL оболочки: `/index.html` Cloudflare перенаправляет на `/`. */
+const SHELL_URL = '/';
 const SERVICE_PREFIXES = ['/api', '/auth', '/telegram'];
 
 function hasPrefix(pathname, prefixes) {
@@ -54,10 +56,13 @@ function isUsableResponse(pathname, response) {
 }
 
 /**
- * Полная подготовка новой версии. Пока набор не собран целиком, установка
- * падает и рабочая версия продолжает обслуживать приложение.
+ * Полная подготовка новой версии. Версия адресуется содержимым оболочки,
+ * поэтому запись идёт только в собственный кэш B, а кэш рабочей A не меняется.
+ * Пока набор не собран целиком, установка падает и A продолжает обслуживать
+ * приложение; полностью готовая версия с тем же содержимым переиспользуется.
  */
 async function prepareShell() {
+  if (await caches.has(CACHE_NAME)) return;
   const cache = await caches.open(CACHE_NAME);
   try {
     for (const pathname of SHELL_FILES) {
@@ -104,16 +109,25 @@ self.addEventListener('activate', (event) => {
 /**
  * HTML навигации ревалидируется в сети, офлайн отдаётся сохранённая оболочка.
  * Ответ навигации не кэшируется, поэтому URL задачи и query не попадают на диск.
+ *
+ * Полученный HTML принимается только если все его публичные скрипты и стили
+ * доступны. Пока обновление B не завершено, новый запуск получает рабочий A,
+ * а не HTML с отсутствующей зависимостью.
  */
 async function navigationResponse(request) {
+  let response = null;
   try {
-    const response = await fetch(request);
-    if (response) return response;
+    response = await fetch(request);
   } catch {
     // Нет сети: ниже публичная оболочка.
   }
+  if (response) {
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+    if (!contentType.includes('text/html')) return response;
+    if (await htmlIsUsable(response)) return response;
+  }
   const cache = await caches.open(CACHE_NAME);
-  const shell = await cache.match('/index.html');
+  const shell = await cache.match(SHELL_URL);
   if (shell) return shell;
   return new Response(
     '<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>TaskBoard</title></head>' +
@@ -123,6 +137,48 @@ async function navigationResponse(request) {
       headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' },
     },
   );
+}
+
+/** Публичные скрипты и стили из HTML: только собственные пути сборки. */
+function referencedAssets(html) {
+  const found = new Set();
+  const pattern = /(?:src|href)="(\/assets\/[^"?#]+)"/g;
+  let match = pattern.exec(html);
+  while (match) {
+    const pathname = match[1];
+    if (typeof pathname === 'string' && pathname.length > 0) found.add(pathname);
+    match = pattern.exec(html);
+  }
+  return [...found];
+}
+
+/**
+ * Все зависимости HTML доступны: из кэша этой версии или по сети с ожидаемым
+ * типом. Иначе запуск нового неполного билда не происходит.
+ */
+async function htmlIsUsable(response) {
+  let html;
+  try {
+    html = await response.clone().text();
+  } catch {
+    return false;
+  }
+  const cache = await caches.open(CACHE_NAME);
+  for (const pathname of referencedAssets(html)) {
+    const cached = await cache.match(pathname);
+    if (cached) continue;
+    try {
+      const asset = await fetch(pathname, {
+        credentials: 'omit',
+        cache: 'reload',
+        redirect: 'error',
+      });
+      if (!isUsableResponse(pathname, asset)) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 /** Хешированные файлы этой сборки: только точный публичный путь без query. */

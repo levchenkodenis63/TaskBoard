@@ -35,6 +35,7 @@ function setup(options: { visible?: boolean } = {}) {
   let visible = options.visible ?? true;
   const deferred: Array<() => void> = [];
   let refreshes = 0;
+  let offlineEvents = 0;
   const stop = startSync({
     refresh: () => {
       refreshes += 1;
@@ -42,6 +43,9 @@ function setup(options: { visible?: boolean } = {}) {
     isVisible: () => visible,
     windowTarget,
     documentTarget,
+    onOffline: () => {
+      offlineEvents += 1;
+    },
     defer: (callback) => deferred.push(callback),
   });
   return {
@@ -50,6 +54,7 @@ function setup(options: { visible?: boolean } = {}) {
     deferred,
     stop,
     refreshes: () => refreshes,
+    offlineEvents: () => offlineEvents,
     async flush() {
       while (deferred.length > 0) deferred.shift()?.();
       await Promise.resolve();
@@ -62,10 +67,25 @@ function setup(options: { visible?: boolean } = {}) {
 }
 
 describe('PWA-05: события возврата', () => {
-  it('подписан на focus, online, pageshow и visibilitychange', () => {
+  it('подписан на возврат, сеть и потерю связи', () => {
     const sync = setup();
-    expect(sync.windowTarget.types).toEqual(['focus', 'online', 'pageshow']);
+    expect(sync.windowTarget.types).toEqual(['focus', 'online', 'pageshow', 'offline']);
     expect(sync.documentTarget.types).toEqual(['visibilitychange']);
+  });
+
+  it('потеря связи обновляет статус без сетевого чтения', async () => {
+    const sync = setup({ visible: false });
+    sync.windowTarget.fire('offline');
+    await sync.flush();
+    expect(sync.offlineEvents()).toBe(1);
+    // Скрытая вкладка и offline не запускают чтение.
+    expect(sync.refreshes()).toBe(0);
+
+    sync.setVisible(true);
+    sync.windowTarget.fire('offline');
+    await sync.flush();
+    expect(sync.offlineEvents()).toBe(2);
+    expect(sync.refreshes()).toBe(0);
   });
 
   it('фокус и видимость одного возврата дают одно обновление', async () => {
@@ -131,6 +151,43 @@ describe('PWA-05: события возврата', () => {
     deferred.shift()?.();
     expect(refreshes).toBe(1);
     pending.finish?.();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(refreshes).toBe(2);
+  });
+
+  it('событие во время чужого (ручного) чтения даёт повтор после него', async () => {
+    const windowTarget = createTarget();
+    const documentTarget = createTarget();
+    const deferred: Array<() => void> = [];
+    const resolvers: Array<() => void> = [];
+    let manualInFlight = true;
+    let refreshes = 0;
+    startSync({
+      refresh: () => {
+        refreshes += 1;
+        return new Promise<void>((resolve) => {
+          resolvers.push(resolve);
+        });
+      },
+      isBusy: () => manualInFlight,
+      isVisible: () => true,
+      windowTarget,
+      documentTarget,
+      defer: (callback) => deferred.push(callback),
+    });
+
+    // Событие online пришло, пока выполнялся ручной refresh.
+    windowTarget.fire('online');
+    deferred.shift()?.();
+    await Promise.resolve();
+    expect(refreshes).toBe(1);
+
+    // Ручной запрос завершился: координатор запускает собственное чтение.
+    manualInFlight = false;
+    resolvers[0]?.();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(refreshes).toBe(2);
+    resolvers[1]?.();
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(refreshes).toBe(2);
   });
