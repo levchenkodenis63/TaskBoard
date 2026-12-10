@@ -3,7 +3,7 @@
 **Роль/модель** — Developer, DeepSeek Flash Native High / Economy Developer v2.7.
 **Ветка** — `feature/tsk-008`. **Base** — `a7b8a439114e706d1189ebf43dc89f267d92cd9a` (`main`, совпадает с `origin/main`).
 **Head реализации** — `764dd7b` (`feat(tsk-008): private telegram webhook with deduplicated D1 writes`); поверх идёт docs-коммит этого отчёта.
-**Статус** — `READY_FOR_REVIEW`. **PR** — см. раздел «Передача» (один PR в `main`).
+**Статус** — `READY_FOR_REVIEW`. **PR** — [#7](https://github.com/levchenkodenis63/TaskBoard/pull/7) (`feature/tsk-008` → `main`).
 
 ## Итог Preflight
 
@@ -110,6 +110,12 @@
 Цикл 1 (единственный): реализация по постановке, самопроверка на изолированной D1 и mock Bot API. Существенных замечаний ревью пока нет — ожидается Primary/ Final Reviewer.
 
 Расходы, токены и кэш — нет данных (значения не передавались в сессии).
+
+## Передача
+
+- **PR** — #7, <https://github.com/levchenkodenis63/TaskBoard/pull/7>, `feature/tsk-008` → `main`, один PR на задачу.
+- **Коммиты PR** — `764dd7b` (реализация), `23c2c93` и последующие docs-коммиты отчёта; base `a7b8a43`.
+- **Статус** — `READY_FOR_REVIEW`. Review запускает PO вручную.
 
 ## Следующий шаг
 
