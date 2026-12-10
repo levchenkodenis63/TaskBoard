@@ -94,6 +94,44 @@ describe('GET /api/v1/me', () => {
       harness.close();
     }
   });
+
+  it('запрос с чужим ожидаемым пользователем отклоняется без данных и без гашения сессии', async () => {
+    const harness = createHarness();
+    try {
+      const login = await harness.login();
+      const userId = harness.sql<{ id: string }>('SELECT id FROM users')[0]?.id ?? '';
+
+      const mismatch = await harness.request('/api/v1/me', {
+        headers: {
+          cookie: login.sessionCookie ?? '',
+          'X-Taskboard-Expected-User': '00000000-0000-4000-8000-000000000000',
+        },
+      });
+      expect(mismatch.status).toBe(401);
+      expect(mismatch.headers.get('cache-control')).toBe('no-store');
+      const body = (await mismatch.json()) as Record<string, unknown>;
+      expect(body).not.toHaveProperty('user');
+      // Cookie нового владельца сохраняется: привязка не отзывает сессию.
+      expect(readSetCookies(mismatch)).toHaveLength(0);
+
+      const match = await harness.request('/api/v1/me', {
+        headers: {
+          cookie: login.sessionCookie ?? '',
+          'X-Taskboard-Expected-User': userId,
+        },
+      });
+      expect(match.status).toBe(200);
+      await expect(match.json()).resolves.toEqual({ user: { id: userId } });
+
+      // Старый клиент без заголовка продолжает работать.
+      const legacy = await harness.request('/api/v1/me', {
+        headers: { cookie: login.sessionCookie ?? '' },
+      });
+      expect(legacy.status).toBe(200);
+    } finally {
+      harness.close();
+    }
+  });
 });
 
 describe('POST /api/v1/auth/logout', () => {

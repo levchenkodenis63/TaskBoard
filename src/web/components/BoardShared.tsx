@@ -283,3 +283,26 @@ export function ReadStateNotices({
     </>
   );
 }
+
+/**
+ * Состояние связи устройства (TSK-010, PWA-04): известная недоступность сети.
+ * Запись при этом недоступна, а после восстановления связи обновление
+ * запускается событием `online`. Сбой чтения показывает ReadStateNotices.
+ */
+export function ConnectionStatus({
+  connection,
+  readFailed,
+}: {
+  connection: 'online' | 'offline';
+  readFailed: boolean;
+}) {
+  if (connection !== 'offline' || readFailed) return null;
+  return (
+    <p
+      role="status"
+      className="border-b border-[var(--tb-line)] bg-[var(--tb-inset)] px-3 py-2 text-xs text-[var(--tb-muted)] sm:px-5"
+    >
+      Нет сети. Изменения недоступны до восстановления соединения, данные обновятся после него.
+    </p>
+  );
+}

@@ -1,0 +1,69 @@
+/**
+ * Сборка публичного service worker (TSK-010).
+ *
+ * Единый allowlist оболочки для vite.config.ts и тестов: только публичные
+ * same-origin файлы этой сборки. Шаблон лежит в `sw.template.js`; сборка
+ * подставляет в него версию и список файлов.
+ */
+
+export const SHELL_PUBLIC_FILES = [
+  '/',
+  '/index.html',
+  '/manifest.webmanifest',
+  '/icons/icon-192.png',
+  '/icons/icon-512.png',
+  '/icons/icon-maskable-512.png',
+  '/icons/apple-touch-icon-180.png',
+] as const;
+
+export const SW_VERSION_PLACEHOLDER = '__TASKBOARD_SW_BUILD__';
+export const SW_ASSETS_PLACEHOLDER = '__TASKBOARD_SW_ASSETS__';
+
+/** Хешированные JS/CSS текущей сборки; прочие артефакты в оболочку не входят. */
+const HASHED_ASSET = /\.(?:js|css)$/;
+/** Сам скрипт SW и карта исходников не кэшируются как оболочка. */
+const EXCLUDED_FILES = new Set(['sw.js']);
+
+/**
+ * Allowlist оболочки: публичные файлы приложения + хешированные JS/CSS
+ * собранного клиента. Список фиксирован, поэтому произвольные URL, query и
+ * приватные ответы в Cache Storage не попадают.
+ */
+export function shellAssetUrls(fileNames: readonly string[]): string[] {
+  const urls = new Set<string>(SHELL_PUBLIC_FILES);
+  for (const fileName of fileNames) {
+    const normalized = fileName.replace(/^\/+/, '');
+    if (normalized.length === 0) continue;
+    if (normalized.includes('..') || normalized.includes('?') || normalized.includes('#')) continue;
+    if (EXCLUDED_FILES.has(normalized)) continue;
+    if (!HASHED_ASSET.test(normalized)) continue;
+    urls.add(`/${normalized}`);
+  }
+  return [...urls].sort();
+}
+
+export interface ServiceWorkerBuild {
+  /** Hex-хеш сборки: имя кэша и версия оболочки. */
+  readonly version: string;
+  /** Точные публичные пути, которые кэшируются. */
+  readonly assets: readonly string[];
+}
+
+/**
+ * Подстановка версии и allowlist в шаблон. Плейсхолдеры обязательны: сборка
+ * не должна выпустить SW без версии или со старым набором файлов.
+ */
+export function renderServiceWorker(template: string, build: ServiceWorkerBuild): string {
+  if (!/^[0-9a-f]{8,64}$/.test(build.version)) {
+    throw new Error('Версия service worker: ожидается hex-хеш сборки');
+  }
+  if (!template.includes(SW_VERSION_PLACEHOLDER)) {
+    throw new Error('Шаблон service worker: нет плейсхолдера версии');
+  }
+  if (!template.includes(SW_ASSETS_PLACEHOLDER)) {
+    throw new Error('Шаблон service worker: нет плейсхолдера файлов оболочки');
+  }
+  return template
+    .replace(SW_VERSION_PLACEHOLDER, build.version)
+    .replace(SW_ASSETS_PLACEHOLDER, JSON.stringify(build.assets, null, 2));
+}

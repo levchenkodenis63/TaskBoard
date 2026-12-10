@@ -127,6 +127,8 @@ export interface BoardState {
   fetchedTasks: Record<string, Task>;
   unknownWriteTaskId: string | null;
   offline: boolean;
+  /** Состояние связи устройства: статус для офлайн-старта и отказа записи. */
+  connection: 'online' | 'offline';
   /** Выход очистил экран, но сервер его ещё не подтвердил. */
   logoutPending: boolean;
   logoutError: string | null;
@@ -178,6 +180,8 @@ export interface BoardControllerOptions {
   cancelSchedule?: (handle: unknown) => void;
   debounceMs?: number;
   limit?: number;
+  /** Доступность сети устройства; в тестах подменяется. */
+  isOnline?: () => boolean;
 }
 
 export interface BoardController {
@@ -305,6 +309,7 @@ function initialState(): BoardState {
     fetchedTasks: {},
     unknownWriteTaskId: null,
     offline: false,
+    connection: 'online',
     logoutPending: false,
     logoutError: null,
   };
@@ -316,6 +321,16 @@ function defaultTimeZone(): string {
   } catch {
     return 'UTC';
   }
+}
+
+/**
+ * Сеть устройства без DOM-типов: `navigator.onLine === false` означает
+ * известную недоступность. Неизвестное состояние считается доступным и
+ * проверяется фактическим запросом.
+ */
+function defaultIsOnline(): boolean {
+  const scope = globalThis as { navigator?: { onLine?: boolean } };
+  return scope.navigator?.onLine !== false;
 }
 
 interface PatchBuild {
@@ -374,6 +389,7 @@ class BoardControllerImpl implements BoardController {
   private readonly cancelSchedule: (handle: unknown) => void;
   private readonly debounceMs: number;
   private readonly limit: number;
+  private readonly isOnline: () => boolean;
 
   private state: BoardState = initialState();
   private readonly listeners = new Set<(state: BoardState) => void>();
@@ -388,6 +404,10 @@ class BoardControllerImpl implements BoardController {
   private searchTimer: unknown = null;
   private noticeId = 0;
   private started = false;
+  /** Проверка сессии по событию возврата: один повтор, без параллельных стартов. */
+  private sessionRetry: Promise<void> | null = null;
+  /** Единый процесс обновления: повторные клики и события присоединяются. */
+  private refreshInFlight: Promise<void> | null = null;
   /**
    * Чтение задач (доска или история) запрошено до подтверждения сохранённого
    * фильтра. Запрос не отправляется, а выполняется после проверки списка.
@@ -403,6 +423,7 @@ class BoardControllerImpl implements BoardController {
     this.cancelSchedule = options.cancelSchedule ?? ((handle) => clearTimeout(handle as number));
     this.debounceMs = options.debounceMs ?? DEFAULT_DEBOUNCE_MS;
     this.limit = options.limit ?? DEFAULT_PAGE_LIMIT;
+    this.isOnline = options.isOnline ?? defaultIsOnline;
   }
 
   getState = (): BoardState => this.state;
@@ -462,6 +483,18 @@ class BoardControllerImpl implements BoardController {
     });
   }
 
+  /**
+   * Известная недоступность сети (PWA-04): запись не отправляется, черновик
+   * остаётся у пользователя, ложного успеха нет. Автоматического повтора нет.
+   */
+  private blockedByOffline(): { status: 'error'; message: string } | null {
+    if (this.isOnline()) return null;
+    const message = 'Нет сети: изменение не отправлено. Повторите после восстановления связи.';
+    this.setState({ connection: 'offline', offline: true });
+    this.pushNotice({ kind: 'error', message });
+    return { status: 'error', message };
+  }
+
   // -------------------------------------------------------------- сессия и вход
 
   async start(): Promise<void> {
@@ -469,6 +502,7 @@ class BoardControllerImpl implements BoardController {
     this.started = true;
     const epoch = ++this.sessionEpoch;
     this.resetPrivateState('loading', null);
+    this.setState({ connection: this.isOnline() ? 'online' : 'offline' });
 
     try {
       const me = await this.client.getMe();
@@ -478,6 +512,9 @@ class BoardControllerImpl implements BoardController {
         this.resetPrivateState('error', 'Сервер не вернул пользователя');
         return;
       }
+      // Добавочная привязка запросов к подтверждённому пользователю:
+      // cookie сменилась в соседней вкладке — сервер ответит 401, а не данными B.
+      this.client.setExpectedUser(userId);
       const settings = loadUiSettings(this.storage, userId);
       const restoredFilterPending = settings.projectFilter.kind === 'project';
       this.setState({
@@ -489,6 +526,7 @@ class BoardControllerImpl implements BoardController {
         restoredFilterPending,
         searchInput: '',
         query: '',
+        connection: 'online',
       });
       if (restoredFilterPending) {
         // Сохранённый UUID сначала сверяется со списком своих проектов, иначе
@@ -504,14 +542,30 @@ class BoardControllerImpl implements BoardController {
         this.resetPrivateState('anonymous', null);
         return;
       }
-      this.resetPrivateState('error', errorMessage(error));
+      const offline = !this.isOnline() || (isApiError(error) && error.kind === 'network');
+      this.resetPrivateState(
+        'error',
+        offline
+          ? 'Нет сети. Данные загрузятся после восстановления соединения.'
+          : errorMessage(error),
+      );
+      if (offline) this.setState({ connection: 'offline' });
     }
   }
 
   async retrySession(): Promise<void> {
-    this.started = false;
-    this.state = initialState();
-    await this.start();
+    if (this.sessionRetry) return this.sessionRetry;
+    const run = (async () => {
+      this.started = false;
+      this.state = initialState();
+      await this.start();
+    })();
+    this.sessionRetry = run;
+    try {
+      await run;
+    } finally {
+      if (this.sessionRetry === run) this.sessionRetry = null;
+    }
   }
 
   async logout(): Promise<void> {
@@ -570,6 +624,9 @@ class BoardControllerImpl implements BoardController {
     this.boardParams = null;
     this.historyParams = null;
     this.deferredRead = false;
+    // Прежний ожидаемый пользователь больше не подтверждён: новые запросы
+    // не привязываются к нему, а поздние ответы отбрасываются по epoch.
+    this.client.setExpectedUser(null);
     this.setState({
       session,
       sessionMessage: message,
@@ -653,7 +710,9 @@ class BoardControllerImpl implements BoardController {
       return;
     }
     const message = errorMessage(error);
-    if (isApiError(error) && error.kind === 'network') this.setState({ offline: true });
+    if (isApiError(error) && error.kind === 'network') {
+      this.setState({ offline: true, connection: 'offline' });
+    }
     if (target === 'board') {
       this.setState((state) => ({ board: { ...state.board, status: 'error', error: message } }));
     } else if (target === 'history') {
@@ -709,6 +768,7 @@ class BoardControllerImpl implements BoardController {
   private applySnapshot(snapshot: TaskSnapshot): void {
     this.setState(() => ({
       offline: false,
+      connection: 'online',
       board: {
         status: 'ready',
         tasks: snapshot.tasks,
@@ -1045,6 +1105,8 @@ class BoardControllerImpl implements BoardController {
     const description = validateDescription(input.description);
     if (!description.ok) return { status: 'invalid', message: 'Description слишком длинный' };
     if (this.state.pending[NEW_TASK_KEY]) return { status: 'in_flight' };
+    const offline = this.blockedByOffline();
+    if (offline) return offline;
 
     const body: CreateTaskWireBody = { summary: summary.value };
     if (input.description !== undefined) body.description = description.value;
@@ -1108,6 +1170,8 @@ class BoardControllerImpl implements BoardController {
     if (patch.changed === false || !patch.body) return { status: 'unchanged' };
     if (this.state.pending[taskId]) return { status: 'in_flight' };
     if (this.state.session !== 'ready') return { status: 'unauthorized' };
+    const offline = this.blockedByOffline();
+    if (offline) return offline;
 
     const epoch = this.sessionEpoch;
     this.setPending(taskId, true);
@@ -1139,6 +1203,8 @@ class BoardControllerImpl implements BoardController {
     }
     if (this.state.pending[taskId]) return { status: 'in_flight' };
     if (this.state.session !== 'ready') return { status: 'unauthorized' };
+    const offline = this.blockedByOffline();
+    if (offline) return offline;
 
     const epoch = this.sessionEpoch;
     this.setPending(taskId, true);
@@ -1173,6 +1239,8 @@ class BoardControllerImpl implements BoardController {
     if (task.status === status) return { status: 'noop' };
     if (this.state.pending[taskId]) return { status: 'in_flight' };
     if (this.state.session !== 'ready') return { status: 'unauthorized' };
+    const offline = this.blockedByOffline();
+    if (offline) return offline;
 
     const epoch = this.sessionEpoch;
     this.setPending(taskId, true);
@@ -1401,7 +1469,7 @@ class BoardControllerImpl implements BoardController {
     try {
       const projects = await this.client.listProjects();
       if (!this.isCurrent(epoch, seq, this.projectSeq)) return false;
-      this.setState({ projects: sortProjects(projects), projectsStatus: 'ready', offline: false });
+      this.setState({ projects: sortProjects(projects), projectsStatus: 'ready', offline: false, connection: 'online' });
       // Успешное чтение подтвердило отсутствие выбранного проекта.
       this.handleMissingFilterProject();
       return true;
@@ -1485,6 +1553,8 @@ class BoardControllerImpl implements BoardController {
     const validated = validateProjectName(name);
     if (!validated.ok) return { status: 'invalid', message: 'Имя проекта: 1–80 символов' };
     if (this.state.pending['project:new']) return { status: 'in_flight' };
+    const offline = this.blockedByOffline();
+    if (offline) return offline;
 
     const epoch = this.sessionEpoch;
     this.setPending('project:new', true);
@@ -1544,6 +1614,8 @@ class BoardControllerImpl implements BoardController {
     const normalized = { name: validated.value, color: form.color };
     const dirty = projectDirtyFields(base, normalized);
     if (dirty.length === 0) return { status: 'unchanged' };
+    const offline = this.blockedByOffline();
+    if (offline) return offline;
 
     const body: { version: number; name?: string; color?: string } = { version: base.version };
     if (dirty.includes('name')) body.name = normalized.name;
@@ -1637,6 +1709,8 @@ class BoardControllerImpl implements BoardController {
     const project = this.state.projects.find((item) => item.id === id) ?? null;
     if (!project) return { status: 'not_found', message: 'Проект не найден' };
     if (this.state.pending[`project:${id}`]) return { status: 'in_flight' };
+    const offline = this.blockedByOffline();
+    if (offline) return offline;
 
     const epoch = this.sessionEpoch;
     this.setPending(`project:${id}`, true);
@@ -1734,15 +1808,52 @@ class BoardControllerImpl implements BoardController {
 
   // --------------------------------------------------------------- обновление
 
-  async refresh(): Promise<void> {
+  /**
+   * Единый процесс обновления (PWA-05): события возврата, восстановление сети
+   * и ручная кнопка используют один запуск. Повторный вызов во время
+   * выполняющегося обновления присоединяется к нему, поэтому близкие события
+   * и клики не дублируют чтения. Скрытая вкладка событий не получает.
+   */
+  refresh = (): Promise<void> => {
+    if (this.refreshInFlight) return this.refreshInFlight;
+    const run = this.runRefresh();
+    this.refreshInFlight = run;
+    void run.then(
+      () => {
+        if (this.refreshInFlight === run) this.refreshInFlight = null;
+      },
+      () => {
+        if (this.refreshInFlight === run) this.refreshInFlight = null;
+      },
+    );
+    return run;
+  };
+
+  private async runRefresh(): Promise<void> {
+    const online = this.isOnline();
+    this.setState({ connection: online ? 'online' : 'offline' });
+
+    if (this.state.session === 'loading' || this.sessionRetry) return;
+    if (this.state.session === 'error') {
+      // Холодный старт офлайн или сбой проверки сессии: повтор только по
+      // событию возврата/сети, без автоматического цикла.
+      await this.retrySession();
+      return;
+    }
     if (this.state.session !== 'ready') return;
+
+    const epoch = this.sessionEpoch;
     if (this.state.restoredFilterPending) {
       // Неподтверждённый фильтр: сначала список своих проектов, потом доска.
-      await this.verifyRestoredFilter(this.sessionEpoch);
+      await this.verifyRestoredFilter(epoch);
       return;
     }
     await Promise.all([this.loadProjects(), this.loadBoard(true)]);
-    if (this.state.history.expanded) await this.reloadHistory();
+    if (epoch !== this.sessionEpoch) return;
+    if (this.state.history.expanded) {
+      await this.reloadHistory();
+      if (epoch !== this.sessionEpoch) return;
+    }
     this.setState({ unknownWriteTaskId: null });
   }
 }
