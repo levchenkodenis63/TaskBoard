@@ -6,7 +6,7 @@ import {
   type InlineKeyboardMarkup,
   type ReplyKeyboardMarkup,
 } from './api';
-import { encodeCallback } from './callbacks';
+import { canEncodePageOffset, encodeCallback } from './callbacks';
 
 /**
  * Тексты и клавиатуры бота: plain text без parse_mode, чтобы приватное
@@ -284,13 +284,14 @@ export function projectMenuKeyboard(entries: ProjectMenuEntries): InlineKeyboard
       }),
     });
   }
-  if (entries.offset + entries.items.length < entries.total) {
+  const nextOffset = entries.offset + PROJECT_PAGE_SIZE;
+  if (entries.offset + entries.items.length < entries.total && canEncodePageOffset(nextOffset)) {
     navigation.push({
       text: 'Дальше',
       callback_data: encodeCallback({
         kind: 'projectMenu',
         taskId: entries.taskId,
-        offset: entries.offset + PROJECT_PAGE_SIZE,
+        offset: nextOffset,
       }),
     });
   }

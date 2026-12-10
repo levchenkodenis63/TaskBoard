@@ -988,10 +988,8 @@ async function assignProject(
   });
 
   if (run.status === 'duplicate') return null;
-  if (run.status === 'rate_limited') {
-    await replyRateLimited(ctx, callback.chatId);
-    return null;
-  }
+  // Отказ по квоте возвращается текстом ответа: answerCallbackQuery обязателен.
+  if (run.status === 'rate_limited') return TEXTS.rateLimited;
   const updated = run.value;
   if (!updated.ok) {
     await sendCardById(ctx, callback.chatId, userId, action.taskId);
@@ -1040,10 +1038,8 @@ async function applyTaskMutation(
   });
 
   if (run.status === 'duplicate') return null;
-  if (run.status === 'rate_limited') {
-    await replyRateLimited(ctx, callback.chatId);
-    return null;
-  }
+  // Первое отклонение по квоте отвечает на callback, а не молчанием.
+  if (run.status === 'rate_limited') return TEXTS.rateLimited;
   const updated = run.value;
   if (!updated.ok) {
     // Устаревшая кнопка не перезаписывает задачу: показываем актуальное состояние.

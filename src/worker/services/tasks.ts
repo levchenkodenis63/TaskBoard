@@ -948,8 +948,13 @@ export async function deleteTask(
  */
 export interface StatusPageCursor {
   readonly priority: Priority;
-  /** Нормализованное время сортировки последней показанной строки. */
-  readonly sortAt: string;
+  /**
+   * Нормализованное время сортировки последней показанной строки.
+   * `null` — у строки нет даты (например, `created_at IS NULL`): такие строки
+   * идут после датированных при `ORDER BY ... DESC`, и продолжение внутри их
+   * группы идёт по `task_no`.
+   */
+  readonly sortAt: string | null;
   readonly taskNo: number;
 }
 
@@ -985,19 +990,39 @@ export const STATUS_PAGE_DEFAULT_LIMIT = 10;
 
 const STATUS_PAGE_ORDER = `${PRIORITY_RANK_SQL} ASC, ${SORT_NORM_SQL} DESC, t.task_no DESC`;
 
+/**
+ * Предикат продолжения согласован с SQL-сортировкой: `ORDER BY priority,
+ * sort DESC, task_no DESC` в SQLite ставит строки без даты последними, поэтому
+ * после датированной строки в ту же выборку входят и строки `sort IS NULL`,
+ * а внутри группы NULL продолжение идёт по убыванию `task_no`.
+ */
 function keysetSql(cursor: StatusPageCursor | null | undefined): string {
   if (!cursor) return '';
+  const rank = PRIORITY_ORDER[cursor.priority];
+  if (cursor.sortAt === null) {
+    return ` AND (
+      ${PRIORITY_RANK_SQL} > ${rank}
+      OR (${PRIORITY_RANK_SQL} = ${rank} AND ${SORT_NORM_SQL} IS NULL AND t.task_no < ?)
+    )`;
+  }
   return ` AND (
-    ${PRIORITY_RANK_SQL} > ?
-    OR (${PRIORITY_RANK_SQL} = ? AND ${SORT_NORM_SQL} < ?)
-    OR (${PRIORITY_RANK_SQL} = ? AND ${SORT_NORM_SQL} = ? AND t.task_no < ?)
+    ${PRIORITY_RANK_SQL} > ${rank}
+    OR (${PRIORITY_RANK_SQL} = ${rank} AND (${SORT_NORM_SQL} < ? OR ${SORT_NORM_SQL} IS NULL))
+    OR (${PRIORITY_RANK_SQL} = ${rank} AND ${SORT_NORM_SQL} = ? AND t.task_no < ?)
   )`;
 }
 
 function keysetParams(cursor: StatusPageCursor | null | undefined): unknown[] {
   if (!cursor) return [];
-  const rank = PRIORITY_ORDER[cursor.priority];
-  return [rank, rank, cursor.sortAt, rank, cursor.sortAt, cursor.taskNo];
+  if (cursor.sortAt === null) return [cursor.taskNo];
+  return [cursor.sortAt, cursor.sortAt, cursor.taskNo];
+}
+
+/** Ключ сортировки строки: `null`, если даты нет (согласовано с SQL). */
+function pageSortKeyOf(row: TaskRow): string | null {
+  const value = row.status === 'DONE' ? row.completedAt : row.createdAt;
+  const parsed = instantMs(value);
+  return parsed === null ? null : new Date(parsed).toISOString();
 }
 
 export async function listStatusPage(
@@ -1053,7 +1078,7 @@ export async function listStatusPage(
       hasMore && last
         ? {
             priority: last.priority,
-            sortAt: sortTimeOf(last),
+            sortAt: pageSortKeyOf(last),
             taskNo: last.taskNo,
           }
         : null,

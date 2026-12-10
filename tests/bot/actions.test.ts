@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { MAX_CALLBACK_BYTES, compactId } from '../../src/worker/bot/callbacks';
+import {
+  MAX_CALLBACK_BYTES,
+  canEncodePageOffset,
+  compactId,
+  decodeCallback,
+} from '../../src/worker/bot/callbacks';
 import { PROJECT_ACTION_TTL_SECONDS } from '../../src/worker/bot/project-actions';
-import { TEXTS } from '../../src/worker/bot/view';
+import { PROJECT_PAGE_SIZE, TEXTS, projectMenuKeyboard } from '../../src/worker/bot/view';
 import { projectNameKey } from '../../src/shared/projects';
 import {
   WEBHOOK_SECRET,
@@ -651,5 +656,64 @@ describe('BOT-04 — проекты в сценарии назначения', (
     ]);
     expect(bot.count('bot_state')).toBe(0);
     expect(bot.api.sent().filter((message) => message.text.includes('TSK-002'))).toHaveLength(1);
+  });
+});
+
+/**
+ * Регрессия цикла 4: генератор «Дальше» и декодер согласованы. На синтетической
+ * границе offset = 999 990, total = 1 000 001 кнопка выдаёт offset 1 000 000,
+ * и следующая страница остаётся доступной.
+ */
+describe('BOT-04 — согласованность кнопки «Дальше» и декодера', () => {
+  const taskId = '2e4eeb43-fc14-4d68-bc14-f1767f91d370';
+
+  it('offset 1 000 000 кодируется и декодируется', () => {
+    const entries = {
+      taskId,
+      items: Array.from({ length: PROJECT_PAGE_SIZE }, (_, index) => ({
+        name: `Проект ${String(index).padStart(2, '0')}`,
+        token: 'T'.repeat(22),
+      })),
+      clearToken: 'C'.repeat(22),
+      createToken: 'N'.repeat(22),
+      offset: 999_990,
+      total: 1_000_001,
+    };
+
+    const keyboard = projectMenuKeyboard(entries);
+    const next = keyboard.inline_keyboard
+      .flat()
+      .find((button) => button.text === 'Дальше');
+
+    expect(next?.callback_data).toBeDefined();
+    expect(decodeCallback(next?.callback_data ?? '')).toEqual({
+      kind: 'projectMenu',
+      taskId,
+      offset: 1_000_000,
+    });
+    expect(new TextEncoder().encode(next?.callback_data ?? '').byteLength).toBeLessThanOrEqual(
+      MAX_CALLBACK_BYTES,
+    );
+  });
+
+  it('следующая страница на этом смещении действительно существует', () => {
+    expect(canEncodePageOffset(1_000_000)).toBe(true);
+    // Некодируемое смещение никогда не попадает в кнопку.
+    expect(canEncodePageOffset(Number.MAX_SAFE_INTEGER + 1)).toBe(false);
+    expect(canEncodePageOffset(-1)).toBe(false);
+    expect(decodeCallback(`j:${compactId(taskId)}:${'9'.repeat(17)}`)).toBeUndefined();
+  });
+
+  it('последняя страница не выдаёт «Дальше»', () => {
+    const keyboard = projectMenuKeyboard({
+      taskId,
+      items: [{ name: 'Последний', token: 'T'.repeat(22) }],
+      clearToken: 'C'.repeat(22),
+      createToken: 'N'.repeat(22),
+      offset: 1_000_000,
+      total: 1_000_001,
+    });
+
+    expect(keyboard.inline_keyboard.flat().some((button) => button.text === 'Дальше')).toBe(false);
   });
 });

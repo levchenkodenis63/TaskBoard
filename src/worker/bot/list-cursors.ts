@@ -87,7 +87,10 @@ export async function readListCursor(
   if (typeof row.priority !== 'string' || !PRIORITIES.includes(row.priority as Priority)) {
     return undefined;
   }
-  if (typeof row.sortAt !== 'string' || !ISO_RE.test(row.sortAt)) return undefined;
+  // NULL допустим: строка сортировки без даты, продолжение идёт по task_no.
+  if (row.sortAt !== null && (typeof row.sortAt !== 'string' || !ISO_RE.test(row.sortAt))) {
+    return undefined;
+  }
   if (row.taskNo === null || !Number.isSafeInteger(row.taskNo) || row.taskNo < 1) return undefined;
   const bound = (value: string | null): string | null | undefined =>
     value === null ? null : ISO_RE.test(value) ? value : undefined;

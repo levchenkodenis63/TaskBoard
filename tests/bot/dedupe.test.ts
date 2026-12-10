@@ -316,28 +316,52 @@ describe('BOT-02 — квота записи и повторы доставки'
     expect(quotaCount(bot)).toBe(1);
   });
 
-  it('мутации из кнопок тоже считаются и блокируются по квоте', async () => {
+  it('мутации из кнопок считаются, отказ по квоте отвечает на callback', async () => {
     const bot = harness();
     const user = bot.addUser({ id: 'user-a', telegramId: '500006030' });
     const id = Number(user.telegramId);
     await bot.webhook(messageUpdate({ telegramId: id, text: 'Квота кнопок' }));
     const task = bot.sql<{ id: string }>('SELECT id FROM tasks')[0] as { id: string };
 
-    // Доводим квоту до предела, затем кнопка не применяется.
+    // Доводим квоту до предела обычными записями.
     for (let index = 1; index < BOT_WRITE_MAX_ATTEMPTS; index += 1) {
       await bot.webhook(
         messageUpdate({ updateId: 430_000 + index, telegramId: id, text: `Задача ${index}` }),
       );
     }
-    bot.api.reset();
-    await bot.webhook(callbackUpdate({ telegramId: id, data: `s:P:${task.id}:1` }));
 
+    bot.api.reset();
+    const limited = callbackUpdate({
+      updateId: 430_500,
+      telegramId: id,
+      data: `s:P:${task.id}:1`,
+      callbackId: 'callback-quota-1',
+    });
+    const response = await bot.webhook(limited);
+    expect(response.status).toBe(200);
+
+    // Задача не изменилась: квота закрыла запись.
     expect(bot.sql('SELECT status, version FROM tasks WHERE id = ?', task.id)).toEqual([
       { status: 'BACKLOG', version: 1 },
     ]);
-    expect(bot.lastSent()?.text).toBe(TEXTS.rateLimited);
+    // Первое отклонение отвечает на callback с правильным callback_query_id.
+    const answers = bot.api.calls.filter((call) => call.method === 'answerCallbackQuery');
+    expect(answers).toHaveLength(1);
+    expect(answers[0]?.body['callback_query_id']).toBe('callback-quota-1');
+    expect(answers[0]?.body['text']).toBe(TEXTS.rateLimited);
+    const quotaAfterRejection = quotaCount(bot);
 
-    // Новая страница окна: кнопка применяется, версия меняется один раз.
+    // Повтор того же Update: без второй записи, ответа и расхода квоты.
+    bot.api.reset();
+    const repeated = await bot.webhook(limited);
+    expect(repeated.status).toBe(200);
+    expect(bot.sql('SELECT status, version FROM tasks WHERE id = ?', task.id)).toEqual([
+      { status: 'BACKLOG', version: 1 },
+    ]);
+    expect(bot.api.calls).toHaveLength(0);
+    expect(quotaCount(bot)).toBe(quotaAfterRejection);
+
+    // Новое окно: кнопка применяется один раз.
     bot.now += BOT_WRITE_WINDOW_SECONDS;
     await bot.webhook(callbackUpdate({ telegramId: id, data: `s:P:${task.id}:1` }));
     expect(bot.sql('SELECT status, version FROM tasks WHERE id = ?', task.id)).toEqual([

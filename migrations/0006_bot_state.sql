@@ -43,7 +43,9 @@ CREATE TABLE bot_list_cursors (
   priority TEXT NOT NULL CHECK (
     priority IN ('BLOCKER', 'CRITICAL', 'MAJOR', 'NORMAL', 'LOW')
   ),
-  sort_at TEXT NOT NULL,
+  -- NULL — последняя строка без даты: такие строки идут после датированных,
+  -- продолжение внутри их группы идёт по task_no.
+  sort_at TEXT,
   task_no INTEGER NOT NULL CHECK (task_no > 0),
   lower_bound TEXT,
   upper_bound TEXT,

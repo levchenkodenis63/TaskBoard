@@ -107,10 +107,22 @@ export function expandId(value: string): string | undefined {
   return compactId(uuid) === value ? uuid : undefined;
 }
 
-function readOffset(value: string | undefined, max: number): number | undefined {
-  if (typeof value !== 'string' || !/^[0-9]{1,6}$/.test(value)) return undefined;
+/** Максимум смещения страницы: любое безопасное целое из генератора. */
+export const MAX_PAGE_OFFSET = Number.MAX_SAFE_INTEGER;
+
+/**
+ * Смещение страницы меню проектов: генератор выдаёт только значения меньше
+ * фактического размера списка, поэтому декодер принимает любое безопасное
+ * целое — «Дальше» никогда не превращается в недопустимую кнопку.
+ */
+export function canEncodePageOffset(offset: number): boolean {
+  return Number.isSafeInteger(offset) && offset >= 0 && offset <= MAX_PAGE_OFFSET;
+}
+
+function readOffset(value: string | undefined): number | undefined {
+  if (typeof value !== 'string' || !/^[0-9]{1,16}$/.test(value)) return undefined;
   const offset = Number(value);
-  return offset <= max ? offset : undefined;
+  return canEncodePageOffset(offset) ? offset : undefined;
 }
 
 function reverse<T extends string>(record: Readonly<Record<T, string>>, code: string): T | undefined {
@@ -219,7 +231,7 @@ export function decodeCallback(data: string): BotCallback | undefined {
     case 'j': {
       if (parts.length !== 3 || first === undefined || second === undefined) return undefined;
       const taskId = expandId(first);
-      const offset = readOffset(second, 999_999);
+      const offset = readOffset(second);
       if (!taskId || offset === undefined) return undefined;
       return { kind: 'projectMenu', taskId, offset };
     }
