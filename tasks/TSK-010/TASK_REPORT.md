@@ -2,7 +2,9 @@
 
 **ID** — TSK-010. **Роль/модель** — Developer, DeepSeek Flash Native High / Economy Developer, отдельная DSH-сессия. **Статус** — `READY_FOR_REVIEW`.
 
-**Ветка** — `feature/tsk-010`. **Принятая база** — `1ca2b092a89edecd9441a023d8171281ee4523b5` (`origin/main`). **Коммит согласования PO** — `181de9f` (`docs(tsk-010): record PO approval and developer handoff`). **Head реализации** — коммит `feat(tsk-010)` этой ветки (см. историю PR; SHA меняется после push).
+**Ветка** — `feature/tsk-010`. **Принятая база** — `1ca2b092a89edecd9441a023d8171281ee4523b5` (`origin/main`). **Коммит согласования PO** — `181de9f` (`docs(tsk-010): record PO approval and developer handoff`). **Head реализации** — `24b9c78` (`feat(tsk-010)`), обновления отчёта добавляются в тот же PR.
+
+**PR** — [#9](https://github.com/levchenkodenis63/TaskBoard/pull/9), base `main`, head `feature/tsk-010`.
 
 ## Preflight Developer
 
@@ -97,4 +99,4 @@
 
 ## Следующий шаг
 
-PR в `main`, номер и URL передать в чат вместе со `READY_FOR_REVIEW`. Merge, deployment и изменение production требуют отдельного решения PO.
+`READY_FOR_REVIEW`: PR [#9](https://github.com/levchenkodenis63/TaskBoard/pull/9) открыт в `main`. Merge, deployment и изменение production требуют отдельного решения PO.
