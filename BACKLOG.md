@@ -11,7 +11,7 @@
 | TSK-005 | CRITICAL | DONE | Developer | 002,004 | CRUD задач и личных проектов, назначение, номера/версии, изоляция, две миграции, серверная история DONE, поиск, страницы и счётчики. Финальное ревью APPROVED | AC-05–08 и AC-05P/06D/07P/08P/08H/08M |
 | TSK-006 | MAJOR | DONE | Developer | 005 | Kanban интегрирован и принят PO с оговорками. Доказательства и оставшиеся проверки перечислены ниже | AC-09–11 |
 | TSK-007 | MAJOR | DONE | Developer | 006 | [Compact View и пользовательские настройки](tasks/TSK-007/TASK.md), принято PO и интегрировано в [PR #1](https://github.com/levchenkodenis63/TaskBoard/pull/1) | AC-12–15 |
-| TSK-008 | CRITICAL | BACKLOG | Developer | 004,005 | [Telegram Bot](tasks/TSK-008/TASK.md): webhook, onboarding, быстрый ввод, меню, callbacks, редактирование, проекты, история DONE, дедупликация и Web-ссылка на задачу | AC-16–18 |
+| TSK-008 | CRITICAL | DONE | Developer | 004,005 | [Telegram Bot](tasks/TSK-008/TASK.md), принят PO и интегрирован в [PR #7](https://github.com/levchenkodenis63/TaskBoard/pull/7), Worker опубликован на staging. Живой Telegram-прогон отложен до TSK-011 | AC-16–18 |
 | TSK-009 | MAJOR | BACKLOG | Developer | 003,004,007,008 | Mini App, общий frontend, безопасная привязка, deep links | AC-19 |
 | TSK-010 | MAJOR | BACKLOG | Developer | 007,009 | PWA, install, public shell cache, offline state, sync/focus/poll, session cleanup | AC-20–22 |
 | TSK-011 | CRITICAL | BACKLOG | QA + Lead | 005–010 | Сквозные, security и regression tests; независимое review | AC-23, AC-24 и все применимые AC |
@@ -54,6 +54,14 @@ TSK-001 и TSK-002 завершены. Владелец принял TSK-002 п�
 
 После deploy главная и health вернули 200, приватные `/api/v1/me` и `/api/v1/tasks` без сессии — 401, старт Telegram — 302. Опубликованные JS и CSS побайтово совпали со сборкой `735e445`. Авторизованный прогон уведомлений на staging не выполнялся.
 
+## TSK-008 и обновление staging
+
+10 декабря 2026 года PO принял TSK-008 с результатами повторной проверки Lead и разрешил пропустить финальный вердикт Reviewer. [PR #7](https://github.com/levchenkodenis63/TaskBoard/pull/7) слит в `main` squash-коммитом `86ffc2b`. Lead подтвердил совпадение дерева с проверенным `e59aa68`.
+
+С разрешения PO к `taskboard-staging-db` применена `0006_bot_state.sql`. Подтверждены одна запись миграции, наличие `bot_project_actions` и `bot_list_cursors`, nullable `sort_at` и отсутствие нарушений внешних ключей. Коммит `86ffc2b` развёрнут на [Cloudflare staging](https://taskboard-staging.levchenkodenis63.workers.dev/) как Worker version `b1e578aa-5cfd-4bca-b88f-f64166fe4806`, 100% трафика. Предыдущая версия Worker для отката — `c0a93fa3-0b98-49c0-8148-bdb8dbb7a264`.
+
+Главная и health вернули 200, `/api/v1/me` и `/api/v1/tasks` без сессии — 401, старт OIDC — 302 в Telegram. GET webhook вернул 404, POST webhook без конфигурации бота — 503. Служебные маршруты вернули `Cache-Control: no-store`. Опубликованные JS и CSS побайтово совпали со сборкой `86ffc2b`. Токен бота, секрет webhook и регистрация webhook относятся к отдельной живой проверке. Telegram/OIDC end-to-end остаётся `NOT RUN` для TSK-011. Production развёртывание остаётся в TSK-012.
+
 ## Defects & Known Issues
 
 ### BUG-001 — Сброс фокуса при создании проекта из редактора задачи
@@ -77,6 +85,14 @@ TSK-001 и TSK-002 завершены. Владелец принял TSK-002 п�
 - **Фактически** — всплывающие сообщения «задача создана» и «задача сохранена» остаются на экране и накапливаются. Наблюдение PO после приёмки TSK-007. Lead воспроизвёл в локальном Chromium: через 12 секунд всё ещё видны всплывающее подтверждение создания и строка под быстрым вводом. Сценарии ошибок отдельно не проверены.
 - **Severity** — уведомления занимают место и перекрывают часть доски, вручную закрываются. **Priority** — PO запросил подготовить Quick Fix, уровень приоритета не задан. **Статус** — CLOSED.
 - **Решение PO** — исправление принято и интегрировано в [PR #5](https://github.com/levchenkodenis63/TaskBoard/pull/5). [Ревью TSK-018](tasks/TSK-018/REVIEW.md).
+
+### BUG-004 — Telegram-бот не отвечает на staging
+
+- **Описание и шаги** — отправить `/start` в личном чате с тестовым ботом. Ожидается меню или ссылка для входа. На staging Update фиксируется в D1, а исходящий вызов прерывается до обращения к Telegram.
+- **Причина** — `workerd` с `compatibility_date = 2026-11-01` отклоняет `redirect: 'error'` без `fetch_redirect_error`. Исправление использует `redirect: 'manual'` и отклоняет ответ `3xx` без перехода.
+- **Severity** — бот не отвечал на команды и inline-кнопки. **Priority** — PO запросил hotfix на staging. **Статус** — CLOSED.
+- **Решение PO** — повторный `/start` в личном чате на staging получил ответ. PO принял исправление и разрешил squash merge [PR #8](https://github.com/levchenkodenis63/TaskBoard/pull/8).
+- **Staging** — 10 декабря 2026 года код `7fa3df0` развёрнут как Worker version `ff2e0ebe-5887-4689-b50f-9cedf71b00f6`, 100% трафика. Предыдущая версия для отката — `cc405b00-7f02-4f40-85c8-4de2febd0a07`. Прошли 412 автоматических тестов, typecheck, lint, build и проверка `sendMessage`/`answerCallbackQuery` в `workerd` с синтетическим Telegram API. После deploy главная и health вернули 200, `/api/v1/me` без сессии — 401, старт OIDC — 302, POST webhook без секрета — 403. Миграции, параметры webhook и секреты в этом релизе не менялись.
 
 ### TSK-014 — Обход разрешения конфликта при сохранении задачи или проекта
 

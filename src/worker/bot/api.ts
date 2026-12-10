@@ -83,7 +83,8 @@ export class TelegramApi {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(payload),
-        redirect: 'error',
+        // Do not follow redirects on runtimes that lack fetch_redirect_error.
+        redirect: 'manual',
         signal: requestSignal(this.#options.timeoutMs ?? DEFAULT_TIMEOUT_MS),
       });
       return response.ok;
