@@ -5,7 +5,8 @@
 - **Ветка** — `feature/tsk-018`, база `0ef6106bf24494f9ad91ac8968c7dccc51cb03cc` (`origin/main` == `main` на Preflight), стартовый HEAD `4a3f115`.
 - **Статус** — `READY_FOR_REVIEW`.
 - **Постановка** — [tasks/TSK-018/TASK.md](TASK.md). **Дефект** — [BUG-003](../../BACKLOG.md#bug-003--уведомления-об-успешных-действиях-не-скрываются-автоматически).
-- **PR** — открывается в этом цикле; номер, ссылка и `READY_FOR_REVIEW` передаются после публикации (одна ветка, один PR в `main`).
+- **PR** — [#5](https://github.com/levchenkodenis63/TaskBoard/pull/5) в `main` (одна ветка, один PR). **READY_FOR_REVIEW**.
+- **Коммиты** — `fb4180f` (реализация и отчёт), `docs(tsk-018)` (ссылка на PR).
 
 ## Preflight
 
