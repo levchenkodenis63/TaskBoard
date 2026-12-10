@@ -5,7 +5,8 @@
 - **Ветка** — `feature/tsk-017`, база `82c63305da387609768acadc4840914820d41cd8` (`origin/main` == `main` на Preflight).
 - **Статус** — `READY_FOR_REVIEW`.
 - **Постановка** — [tasks/TSK-017/TASK.md](TASK.md). **Дефект** — [BUG-002](../../BACKLOG.md#bug-002--summary-теряется-при-открытии-полного-редактора-из-compact).
-- **PR** — будет указан номер и ссылка после открытия (одна ветка, один PR в `main`).
+- **PR** — [#3](https://github.com/levchenkodenis63/TaskBoard/pull/3) в `main` (одна ветка, один PR).
+- **Коммит** — `92fe13d` `fix(tsk-017): carry quick summary into full editor`.
 
 ## Preflight
 
