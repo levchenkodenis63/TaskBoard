@@ -90,7 +90,8 @@ TSK-001 и TSK-002 завершены. Владелец принял TSK-002 п�
 
 - **Описание и шаги** — отправить `/start` в личном чате с тестовым ботом. Ожидается меню или ссылка для входа. На staging Update фиксируется в D1, а исходящий вызов прерывается до обращения к Telegram.
 - **Причина** — `workerd` с `compatibility_date = 2026-11-01` отклоняет `redirect: 'error'` без `fetch_redirect_error`. Исправление использует `redirect: 'manual'` и отклоняет ответ `3xx` без перехода.
-- **Severity** — бот не отвечает на команды и inline-кнопки. **Priority** — PO запросил hotfix на staging. **Статус** — IN_PROGRESS до проверки реального `/start` и интеграции исправления.
+- **Severity** — бот не отвечал на команды и inline-кнопки. **Priority** — PO запросил hotfix на staging. **Статус** — CLOSED.
+- **Решение PO** — повторный `/start` в личном чате на staging получил ответ. PO принял исправление и разрешил squash merge [PR #8](https://github.com/levchenkodenis63/TaskBoard/pull/8).
 - **Staging** — 10 декабря 2026 года код `7fa3df0` развёрнут как Worker version `ff2e0ebe-5887-4689-b50f-9cedf71b00f6`, 100% трафика. Предыдущая версия для отката — `cc405b00-7f02-4f40-85c8-4de2febd0a07`. Прошли 412 автоматических тестов, typecheck, lint, build и проверка `sendMessage`/`answerCallbackQuery` в `workerd` с синтетическим Telegram API. После deploy главная и health вернули 200, `/api/v1/me` без сессии — 401, старт OIDC — 302, POST webhook без секрета — 403. Миграции, параметры webhook и секреты в этом релизе не менялись.
 
 ### TSK-014 — Обход разрешения конфликта при сохранении задачи или проекта
