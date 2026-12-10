@@ -1,7 +1,8 @@
-import { useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Task } from '../../shared/dto';
 import { NEW_TASK_KEY, type BoardController, type BoardState } from '../board/controller';
 import { BUTTON_BASE, FOCUS_RING } from './primitives';
+import { createNoticeTimers } from './useNoticeTimeout';
 
 export interface QuickCreateProps {
   controller: BoardController;
@@ -36,9 +37,24 @@ export function QuickCreate({
   onSummaryChange,
 }: QuickCreateProps) {
   const [localValue, setLocalValue] = useState('');
-  const [created, setCreated] = useState<Task | null>(null);
+  // Подтверждение хранит свой номер: таймер старого не закроет новое.
+  const [created, setCreated] = useState<{ task: Task; seq: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const composingRef = useRef(false);
+  const seqRef = useRef(0);
+  const timers = useMemo(
+    () =>
+      createNoticeTimers({
+        onTimeout: (seq) =>
+          setCreated((current) => (current !== null && current.seq === seq ? null : current)),
+      }),
+    [],
+  );
+  // Строка «Задача создана» скрывается через 8 секунд; «Открыть» и «×» работают до этого.
+  useEffect(() => {
+    timers.sync(created === null ? [] : [created.seq]);
+  }, [timers, created]);
+  useEffect(() => () => timers.clear(), [timers]);
   const pending = state.pending[NEW_TASK_KEY] === true;
   const value = summary ?? localValue;
   const canSubmit = value.trim().length > 0 && !pending;
@@ -54,7 +70,8 @@ export function QuickCreate({
     const result = await controller.quickCreate(value);
     if (result.status === 'created') {
       setValue('');
-      setCreated(result.task);
+      seqRef.current += 1;
+      setCreated({ task: result.task, seq: seqRef.current });
       return;
     }
     if (result.status === 'in_flight' || result.status === 'stale') return;
@@ -120,11 +137,11 @@ export function QuickCreate({
 
       {created ? (
         <p role="status" className="mt-1 flex flex-wrap items-center gap-2 text-xs text-[var(--tb-muted)]">
-          <span>{`Задача ${created.key} создана`}</span>
+          <span>{`Задача ${created.task.key} создана`}</span>
           <button
             type="button"
             onClick={() => {
-              onOpenTask(created);
+              onOpenTask(created.task);
               setCreated(null);
             }}
             className={`rounded px-1 underline ${FOCUS_RING}`}

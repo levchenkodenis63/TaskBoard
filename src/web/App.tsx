@@ -14,6 +14,7 @@ import { TaskEditorDialog } from './components/TaskEditorDialog';
 import { ProjectDialog } from './components/ProjectDialog';
 import { ViewSettings } from './components/ViewSettings';
 import { BUTTON_BASE, FOCUS_RING } from './components/primitives';
+import { createNoticeTimers, shouldAutoDismissNotice } from './components/useNoticeTimeout';
 
 function browserStorage(): StorageLike | null {
   try {
@@ -437,6 +438,21 @@ function SearchField({ controller, state }: { controller: BoardController; state
 }
 
 function Notices({ controller, state }: { controller: BoardController; state: BoardState }) {
+  // Подтверждения успеха скрываются сами через 8 секунд; у каждого свой отсчёт.
+  const timers = useMemo(
+    () => createNoticeTimers({ onTimeout: (id) => controller.dismissNotice(id) }),
+    [controller],
+  );
+  const autoIds = useMemo(
+    () => state.notices.filter(shouldAutoDismissNotice).map((notice) => notice.id),
+    [state.notices],
+  );
+  useEffect(() => {
+    timers.sync(autoIds);
+  }, [timers, autoIds]);
+  // Уход из сессии размонтирует экран доски: отсчёты старой сессии не мешают новой.
+  useEffect(() => () => timers.clear(), [timers]);
+
   if (state.notices.length === 0) return null;
   return (
     <div
