@@ -388,6 +388,11 @@ class BoardControllerImpl implements BoardController {
   private searchTimer: unknown = null;
   private noticeId = 0;
   private started = false;
+  /**
+   * Чтение задач (доска или история) запрошено до подтверждения сохранённого
+   * фильтра. Запрос не отправляется, а выполняется после проверки списка.
+   */
+  private deferredRead = false;
 
   constructor(options: BoardControllerOptions) {
     this.client = options.client;
@@ -564,6 +569,7 @@ class BoardControllerImpl implements BoardController {
     this.projectSeq += 1;
     this.boardParams = null;
     this.historyParams = null;
+    this.deferredRead = false;
     this.setState({
       session,
       sessionMessage: message,
@@ -661,6 +667,12 @@ class BoardControllerImpl implements BoardController {
 
   private async loadBoard(preserve = false): Promise<boolean> {
     if (this.state.session !== 'ready') return false;
+    if (this.state.restoredFilterPending) {
+      // Сохранённый фильтр ещё не подтверждён: чтение задач ждёт проверки,
+      // затем выполняется с актуальным фильтром и поисковым запросом.
+      this.deferredRead = true;
+      return false;
+    }
     const epoch = this.sessionEpoch;
     const seq = ++this.listSeq;
     const params = this.buildBoardParams();
@@ -713,6 +725,11 @@ class BoardControllerImpl implements BoardController {
 
   private async loadHistoryPage(cursor: string | null): Promise<boolean> {
     if (this.state.session !== 'ready' || isSearchActive(this.state.query)) return false;
+    if (this.state.restoredFilterPending) {
+      // История — тоже чтение задач: без подтверждённого фильтра не запрашивается.
+      this.deferredRead = true;
+      return false;
+    }
     const epoch = this.sessionEpoch;
     const seq = ++this.historySeq;
     const base = this.historyParams ?? this.buildHistoryParams();
@@ -805,6 +822,7 @@ class BoardControllerImpl implements BoardController {
 
   async expandHistory(): Promise<void> {
     if (this.state.session !== 'ready' || isSearchActive(this.state.query)) return;
+    if (this.state.restoredFilterPending) return;
     this.setState((state) => ({ history: { ...state.history, expanded: true } }));
     if (this.state.history.status === 'ready' || this.state.history.status === 'loading') return;
     await this.loadHistoryPage(null);
@@ -818,6 +836,8 @@ class BoardControllerImpl implements BoardController {
 
   selectProject = (filter: ProjectFilter): void => {
     if (sameProjectFilter(this.state.filter, filter)) return;
+    // Явный выбор пользователя заменяет восстановление сохранённого фильтра.
+    this.deferredRead = false;
     // Выбор фильтра запоминается на устройстве: он восстанавливается по user.id.
     const settings: UiSettings = { ...this.state.settings, projectFilter: filter };
     this.persistSettings(settings);
@@ -1408,13 +1428,18 @@ class BoardControllerImpl implements BoardController {
    * Сверка сохранённого фильтра проекта (AC-15). Доска запрашивается только
    * после подтверждённого списка своих проектов: пока проверка не удалась,
    * фильтр сохраняется, доска не читается, повтор доступен пользователю.
+   * После подтверждения выполняется актуальная выборка с текущим поиском и
+   * подтверждённым фильтром (при отсутствии проекта — по «Все задачи»).
    */
   private async verifyRestoredFilter(epoch: number): Promise<void> {
     const ok = await this.loadProjects();
     if (epoch !== this.sessionEpoch || this.state.session !== 'ready') return;
     if (!ok) return;
     this.setState({ restoredFilterPending: false });
-    if (this.state.filter.kind === 'project' && this.state.board.status === 'idle') {
+    if (this.deferredRead || this.state.board.status === 'idle') {
+      // Актуальный запрос (включая поиск) выполняется с подтверждённым фильтром;
+      // при отсутствии проекта фильтр уже переведён на «Все задачи».
+      this.deferredRead = false;
       void this.loadBoard();
     }
   }
@@ -1438,6 +1463,8 @@ class BoardControllerImpl implements BoardController {
     this.persistSettings(settings);
     this.historyParams = null;
     this.boardParams = null;
+    // Список подтверждён: актуальная выборка (включая поиск) идёт сразу по всем.
+    this.deferredRead = false;
     this.setState({
       settings,
       filter: ALL_TASKS_FILTER,

@@ -261,3 +261,123 @@ describe('чистые помощники Compact View', () => {
     expect(statusMatchCounts(tasks)).toEqual({ BACKLOG: 1, IN_PROGRESS: 0, DONE: 2 });
   });
 });
+
+describe('AC-15: поиск до подтверждения сохранённого фильтра', () => {
+  it('ждёт подтверждения списка и выполняет актуальный запрос с проектом', async () => {
+    const harness = createHarness({ storage: storageWithFilter() });
+    const projects = await startWithPendingFilter(harness);
+
+    await harness.controller.submitSearch('release');
+    expect(harness.state().query).toBe('release');
+    expect(harness.state().restoredFilterPending).toBe(true);
+    expect(harness.state().board.status).toBe('idle');
+    // До подтверждения списка проектов GET задач не отправляется.
+    expect(harness.transport.find(isBoardRequest)).toBeUndefined();
+
+    projects.respond(200, { projects: [makeProject({ id: PROJECT_ID })] });
+    await flush();
+
+    const board = harness.transport.take(isBoardRequest);
+    expect(queryOf(board).get('projectId')).toBe(PROJECT_ID);
+    expect(queryOf(board).get('q')).toBe('release');
+    expect(harness.findRequests(isBoardRequest)).toHaveLength(1);
+    board.respond(200, makeSnapshot([]));
+    await flush();
+    expect(harness.state().board.status).toBe('ready');
+    expect(harness.state().restoredFilterPending).toBe(false);
+  });
+
+  it('после временного сбоя повтор применяет последний поисковый запрос', async () => {
+    const harness = createHarness({ storage: storageWithFilter() });
+    const projects = await startWithPendingFilter(harness);
+    projects.fail();
+    await flush();
+    expect(harness.state().restoredFilterPending).toBe(true);
+    expect(harness.state().projectsStatus).toBe('error');
+
+    await harness.controller.submitSearch('старый запрос');
+    await harness.controller.submitSearch('новый запрос');
+    expect(harness.transport.find(isBoardRequest)).toBeUndefined();
+
+    const retry = harness.controller.retryRestoredFilter();
+    harness.transport
+      .take((request) => request.path === '/api/v1/projects')
+      .respond(200, { projects: [makeProject({ id: PROJECT_ID })] });
+    await retry;
+
+    const board = harness.transport.take(isBoardRequest);
+    expect(queryOf(board).get('q')).toBe('новый запрос');
+    expect(queryOf(board).get('projectId')).toBe(PROJECT_ID);
+    expect(harness.findRequests(isBoardRequest)).toHaveLength(1);
+    board.respond(200, makeSnapshot([]));
+    await flush();
+  });
+
+  it('удалённый проект переводит поиск на «Все задачи»', async () => {
+    const harness = createHarness({ storage: storageWithFilter() });
+    const projects = await startWithPendingFilter(harness);
+
+    await harness.controller.submitSearch('release');
+    expect(harness.transport.find(isBoardRequest)).toBeUndefined();
+
+    projects.respond(200, { projects: [] });
+    await flush();
+
+    const board = harness.transport.take(isBoardRequest);
+    expect(queryOf(board).get('projectId')).toBeNull();
+    expect(queryOf(board).get('q')).toBe('release');
+    expect(harness.state().filter).toEqual(ALL_TASKS_FILTER);
+    expect(harness.findRequests(isBoardRequest)).toHaveLength(1);
+    board.respond(200, makeSnapshot([]));
+    await flush();
+  });
+
+  it('задержанный ответ списка после выхода не возобновляет поиск', async () => {
+    const harness = createHarness({ storage: storageWithFilter() });
+    const projects = await startWithPendingFilter(harness);
+    await harness.controller.submitSearch('release');
+
+    const logout = harness.controller.logout();
+    harness.transport
+      .take((request) => request.method === 'POST' && request.path === '/api/v1/auth/logout')
+      .respond(204);
+    await logout;
+
+    projects.respond(200, { projects: [makeProject({ id: PROJECT_ID })] });
+    await flush();
+
+    expect(harness.state().session).toBe('anonymous');
+    expect(harness.state().query).toBe('');
+    expect(harness.transport.find(isBoardRequest)).toBeUndefined();
+  });
+
+  it('поиск и фильтр не переносятся в сессию другого владельца после 401', async () => {
+    const harness = createHarness({ storage: storageWithFilter() });
+    const projects = await startWithPendingFilter(harness);
+    await harness.controller.submitSearch('release');
+    projects.respond(401, { error: { code: 'UNAUTHENTICATED' } });
+    await flush();
+
+    expect(harness.state().session).toBe('expired');
+    expect(harness.transport.find(isBoardRequest)).toBeUndefined();
+
+    const restart = harness.controller.retrySession();
+    harness.transport
+      .take((request) => request.path === '/api/v1/me')
+      .respond(200, { user: { id: 'user-2' } });
+    await restart;
+    await flush();
+
+    harness.transport
+      .take((request) => request.path === '/api/v1/projects')
+      .respond(200, { projects: [] });
+    const board = harness.transport.take(isBoardRequest);
+    expect(queryOf(board).get('q')).toBeNull();
+    expect(queryOf(board).get('projectId')).toBeNull();
+    board.respond(200, makeSnapshot([]));
+    await flush();
+
+    expect(harness.state().query).toBe('');
+    expect(harness.state().restoredFilterPending).toBe(false);
+  });
+});
