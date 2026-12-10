@@ -40,7 +40,10 @@ function useViewportWidth(): number {
   return width;
 }
 
-type EditorState = { mode: 'create' } | { mode: 'edit'; task: Task } | null;
+type EditorState =
+  | { mode: 'create'; summary?: string }
+  | { mode: 'edit'; task: Task }
+  | null;
 type ProjectDialogState = { mode: 'create' } | { mode: 'edit'; id: string } | null;
 
 /** Единственная точка входа SPA: сессия, доска, проекты и редакторы. */
@@ -324,7 +327,7 @@ function BoardScreen({
               controller={controller}
               state={state}
               onOpenTask={openTask}
-              onCreateTask={() => setEditor({ mode: 'create' })}
+              onCreateTask={(initialSummary) => setEditor({ mode: 'create', summary: initialSummary })}
             />
           )}
         </main>
@@ -372,6 +375,7 @@ function BoardScreen({
           controller={controller}
           state={state}
           initialProjectId={state.filter.kind === 'project' ? state.filter.id : null}
+          initialSummary={editor.mode === 'create' ? editor.summary : undefined}
           onClose={() => setEditor(null)}
         />
       ) : null}

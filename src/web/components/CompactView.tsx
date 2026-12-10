@@ -20,8 +20,8 @@ export interface CompactViewProps {
   controller: BoardController;
   state: BoardState;
   onOpenTask: (task: Task) => void;
-  /** Общий редактор: создание, все переходы и смена приоритета. */
-  onCreateTask: () => void;
+  /** Общий редактор: создание с переданным Summary, все переходы и смена приоритета. */
+  onCreateTask: (initialSummary: string) => void;
 }
 
 /**
@@ -31,6 +31,8 @@ export interface CompactViewProps {
  */
 export function CompactView({ controller, state, onOpenTask, onCreateTask }: CompactViewProps) {
   const [quickOpen, setQuickOpen] = useState(false);
+  // Текст быстрого ввода живёт здесь, чтобы передать его в полный редактор.
+  const [quickSummary, setQuickSummary] = useState('');
   const grouped = useMemo(() => groupTasks(state.board.tasks), [state.board.tasks]);
   const projectsById = useMemo(() => indexProjects(state.projects), [state.projects]);
   const searchActive = isSearchActive(state.query);
@@ -120,14 +122,23 @@ export function CompactView({ controller, state, onOpenTask, onCreateTask }: Com
       <div className="sticky top-0 z-20 -mx-1 bg-[var(--tb-bg)] px-1 py-1">
         {quickOpen ? (
           <div className="rounded-xl border border-[var(--tb-line)] bg-[var(--tb-surface)] p-2">
-            <QuickCreate controller={controller} state={state} onOpenTask={onOpenTask} />
+            <QuickCreate
+              controller={controller}
+              state={state}
+              onOpenTask={onOpenTask}
+              summary={quickSummary}
+              onSummaryChange={setQuickSummary}
+            />
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 className={`${BUTTON_BASE} min-h-[44px] flex-1`}
                 onClick={() => {
+                  // Пустой ввод не подставляет пробелы; иначе текст передаётся как есть.
+                  const summary = quickSummary.trim().length > 0 ? quickSummary : '';
                   setQuickOpen(false);
-                  onCreateTask();
+                  setQuickSummary('');
+                  onCreateTask(summary);
                 }}
               >
                 Полный редактор
@@ -135,7 +146,10 @@ export function CompactView({ controller, state, onOpenTask, onCreateTask }: Com
               <button
                 type="button"
                 className={`${BUTTON_BASE} min-h-[44px]`}
-                onClick={() => setQuickOpen(false)}
+                onClick={() => {
+                  setQuickOpen(false);
+                  setQuickSummary('');
+                }}
               >
                 Отмена
               </button>
@@ -144,7 +158,10 @@ export function CompactView({ controller, state, onOpenTask, onCreateTask }: Com
         ) : (
           <button
             type="button"
-            onClick={() => setQuickOpen(true)}
+            onClick={() => {
+              setQuickSummary('');
+              setQuickOpen(true);
+            }}
             className={`min-h-[44px] w-full rounded-xl bg-[var(--tb-accent)] px-4 text-sm font-semibold text-white ${FOCUS_RING}`}
           >
             <span aria-hidden="true">＋</span> Новая задача
