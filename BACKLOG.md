@@ -13,7 +13,7 @@
 | TSK-007 | MAJOR | DONE | Developer | 006 | [Compact View и пользовательские настройки](tasks/TSK-007/TASK.md), принято PO и интегрировано в [PR #1](https://github.com/levchenkodenis63/TaskBoard/pull/1) | AC-12–15 |
 | TSK-008 | CRITICAL | DONE | Developer | 004,005 | [Telegram Bot](tasks/TSK-008/TASK.md), принят PO и интегрирован в [PR #7](https://github.com/levchenkodenis63/TaskBoard/pull/7), Worker опубликован на staging. Живой Telegram-прогон отложен до TSK-011 | AC-16–18 |
 | TSK-009 | MAJOR | CANCELLED | Developer | — | Изначально Mini App, общий frontend, безопасная привязка и deep links. Исключена из MVP по решению PO, см. ниже | AC-19, проверка существующего сценария в TSK-011 |
-| TSK-010 | MAJOR | BACKLOG | Developer | 007,008 | [PWA и синхронизация](tasks/TSK-010/TASK.md). Постановка подготовлена к согласованию PO | AC-20–22 |
+| TSK-010 | MAJOR | BACKLOG | Developer | 007,008 | [PWA и синхронизация](tasks/TSK-010/TASK.md). Постановка и Allowed paths согласованы PO, ожидается запуск Developer | AC-20–22 |
 | TSK-011 | CRITICAL | BACKLOG | QA + Lead | 004–008,010 | Интеграционное тестирование, безопасность авторизации, единая идентификация Web / PWA / Bot / интерфейса в Telegram и независимое ревью | AC-02–04, AC-07/07P, AC-19, AC-23–24 и прочие применимые AC |
 | TSK-012 | CRITICAL | BACKLOG | Lead + Owner | 011 | Production deployment (только по разрешению), runbook, smoke tests, финальная приёмка | AC-25, AC-26 |
 

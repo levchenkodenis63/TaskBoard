@@ -1,6 +1,8 @@
 # TSK-010 — PWA и синхронизация
 
-**Статус** — постановка Technical Lead на согласовании PO. Реализацию начать после согласования. **Ветка** — `feature/tsk-010`. **Принятая база** — `1ca2b092a89edecd9441a023d8171281ee4523b5` (`origin/main` на 10 декабря 2026 года). **Developer** — DeepSeek Flash Native High / Economy Developer, одна DSH-сессия. **Приёмка** — [P09–10](../../PRODUCT.md), [AC-20–22](../../ACCEPTANCE.md) и регрессии принятого MVP.
+**Статус** — 10 декабря 2026 года PO согласовал постановку TSK-010 и Allowed paths в чате передачи. Задача готова к запуску Developer в отдельной DSH-сессии. Запуск инициирует PO.
+
+**Ветка** — `feature/tsk-010`. **Принятая база** — `1ca2b092a89edecd9441a023d8171281ee4523b5` (`origin/main` на 10 декабря 2026 года). **Developer** — DeepSeek Flash Native High / Economy Developer, одна DSH-сессия. **Приёмка** — [P09–10](../../PRODUCT.md), [AC-20–22](../../ACCEPTANCE.md) и регрессии принятого MVP.
 
 ## Цель и зависимости
 
