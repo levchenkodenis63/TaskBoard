@@ -37,6 +37,8 @@ export interface HarnessOptions {
   limit?: number;
   storage?: MemoryStorage;
   debounceMs?: number;
+  /** Доступность сети устройства: по умолчанию доступна. */
+  isOnline?: () => boolean;
 }
 
 export interface Harness {
@@ -69,6 +71,7 @@ export function createHarness(options: HarnessOptions = {}): Harness {
     timeZone: () => options.timeZone ?? 'Europe/Moscow',
     limit: options.limit ?? 50,
     debounceMs: options.debounceMs ?? 300,
+    ...(options.isOnline ? { isOnline: options.isOnline } : {}),
     schedule: (callback) => {
       scheduled.push(callback);
       return callback;

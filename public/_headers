@@ -1,0 +1,23 @@
+# Заголовки публичной оболочки TaskBoard (TSK-010).
+# HTML и скрипт service worker ревалидируются, хешированные assets неизменяемы.
+# Приватные ответы Worker (/api, /auth, /telegram) выставляет no-store сам.
+
+/
+  Cache-Control: no-cache
+
+/index.html
+  Cache-Control: no-cache
+
+/sw.js
+  Cache-Control: no-cache
+  Content-Type: text/javascript; charset=utf-8
+
+/manifest.webmanifest
+  Cache-Control: no-cache
+  Content-Type: application/manifest+json; charset=utf-8
+
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+
+/icons/*
+  Cache-Control: public, max-age=86400

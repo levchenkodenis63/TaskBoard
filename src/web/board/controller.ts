@@ -127,6 +127,13 @@ export interface BoardState {
   fetchedTasks: Record<string, Task>;
   unknownWriteTaskId: string | null;
   offline: boolean;
+  /** Состояние связи устройства: статус для офлайн-старта и отказа записи. */
+  connection: 'online' | 'offline';
+  /**
+   * Возврат из BFCache или смена сессии в другой вкладке: подтверждаем сессию
+   * до показа прежнего приватного снимка.
+   */
+  sessionCheck: 'idle' | 'pending';
   /** Выход очистил экран, но сервер его ещё не подтвердил. */
   logoutPending: boolean;
   logoutError: string | null;
@@ -178,6 +185,13 @@ export interface BoardControllerOptions {
   cancelSchedule?: (handle: unknown) => void;
   debounceMs?: number;
   limit?: number;
+  /** Доступность сети устройства; в тестах подменяется. */
+  isOnline?: () => boolean;
+  /**
+   * Смена сессии затронула соседние вкладки (выход, другой пользователь).
+   * Уведомление не содержит данных; вкладки перечитывают сессию сами.
+   */
+  notifySessionChange?: () => void;
 }
 
 export interface BoardController {
@@ -188,6 +202,20 @@ export interface BoardController {
   logout(): Promise<void>;
   /** Повторяет неподтверждённый выход; вызывается только явным действием. */
   retryLogout(): Promise<void>;
+  /**
+   * Смена сессии в соседней вкладке: приватный снимок сразу скрывается,
+   * текущая сессия перечитывается без данных прежнего пользователя.
+   */
+  invalidateSession(): void;
+  /**
+   * Возврат из BFCache: подтвердить сессию до показа прежнего снимка.
+   * Сетевой сбой сохраняет последний подтверждённый контекст как офлайн-снимок.
+   */
+  revalidateSession(): Promise<void>;
+  /** Известная потеря связи: статус без сетевого чтения. */
+  markOffline(): void;
+  /** Идёт ли уже обновление: события возврата не должны терять повтор. */
+  isRefreshing(): boolean;
   refresh(): Promise<void>;
   /** Повторная сверка сохранённого фильтра проекта со списком своих проектов. */
   retryRestoredFilter(): Promise<void>;
@@ -305,6 +333,8 @@ function initialState(): BoardState {
     fetchedTasks: {},
     unknownWriteTaskId: null,
     offline: false,
+    connection: 'online',
+    sessionCheck: 'idle',
     logoutPending: false,
     logoutError: null,
   };
@@ -316,6 +346,16 @@ function defaultTimeZone(): string {
   } catch {
     return 'UTC';
   }
+}
+
+/**
+ * Сеть устройства без DOM-типов: `navigator.onLine === false` означает
+ * известную недоступность. Неизвестное состояние считается доступным и
+ * проверяется фактическим запросом.
+ */
+function defaultIsOnline(): boolean {
+  const scope = globalThis as { navigator?: { onLine?: boolean } };
+  return scope.navigator?.onLine !== false;
 }
 
 interface PatchBuild {
@@ -374,6 +414,8 @@ class BoardControllerImpl implements BoardController {
   private readonly cancelSchedule: (handle: unknown) => void;
   private readonly debounceMs: number;
   private readonly limit: number;
+  private readonly isOnline: () => boolean;
+  private readonly notifySessionChange: (() => void) | null;
 
   private state: BoardState = initialState();
   private readonly listeners = new Set<(state: BoardState) => void>();
@@ -388,6 +430,15 @@ class BoardControllerImpl implements BoardController {
   private searchTimer: unknown = null;
   private noticeId = 0;
   private started = false;
+  /** Проверка сессии по событию возврата: один повтор, без параллельных стартов. */
+  private sessionRetry: Promise<void> | null = null;
+  /** Единый процесс обновления: повторные клики и события присоединяются. */
+  private refreshInFlight: Promise<void> | null = null;
+  /**
+   * Смена сессии в другой вкладке завершилась выходом: следующий возврат
+   * в приложение перечитывает сессию (в том числе вход другого пользователя).
+   */
+  private pendingSessionRecheck = false;
   /**
    * Чтение задач (доска или история) запрошено до подтверждения сохранённого
    * фильтра. Запрос не отправляется, а выполняется после проверки списка.
@@ -403,6 +454,8 @@ class BoardControllerImpl implements BoardController {
     this.cancelSchedule = options.cancelSchedule ?? ((handle) => clearTimeout(handle as number));
     this.debounceMs = options.debounceMs ?? DEFAULT_DEBOUNCE_MS;
     this.limit = options.limit ?? DEFAULT_PAGE_LIMIT;
+    this.isOnline = options.isOnline ?? defaultIsOnline;
+    this.notifySessionChange = options.notifySessionChange ?? null;
   }
 
   getState = (): BoardState => this.state;
@@ -462,6 +515,18 @@ class BoardControllerImpl implements BoardController {
     });
   }
 
+  /**
+   * Известная недоступность сети (PWA-04): запись не отправляется, черновик
+   * остаётся у пользователя, ложного успеха нет. Автоматического повтора нет.
+   */
+  private blockedByOffline(): { status: 'error'; message: string } | null {
+    if (this.isOnline()) return null;
+    const message = 'Нет сети: изменение не отправлено. Повторите после восстановления связи.';
+    this.setState({ connection: 'offline', offline: true });
+    this.pushNotice({ kind: 'error', message });
+    return { status: 'error', message };
+  }
+
   // -------------------------------------------------------------- сессия и вход
 
   async start(): Promise<void> {
@@ -469,6 +534,7 @@ class BoardControllerImpl implements BoardController {
     this.started = true;
     const epoch = ++this.sessionEpoch;
     this.resetPrivateState('loading', null);
+    this.setState({ connection: this.isOnline() ? 'online' : 'offline' });
 
     try {
       const me = await this.client.getMe();
@@ -478,40 +544,103 @@ class BoardControllerImpl implements BoardController {
         this.resetPrivateState('error', 'Сервер не вернул пользователя');
         return;
       }
-      const settings = loadUiSettings(this.storage, userId);
-      const restoredFilterPending = settings.projectFilter.kind === 'project';
-      this.setState({
-        session: 'ready',
-        sessionMessage: null,
-        userId,
-        settings,
-        filter: settings.projectFilter,
-        restoredFilterPending,
-        searchInput: '',
-        query: '',
-      });
-      if (restoredFilterPending) {
-        // Сохранённый UUID сначала сверяется со списком своих проектов, иначе
-        // доска могла бы запросить чужой или удалённый проект.
-        await this.verifyRestoredFilter(epoch);
-        return;
-      }
-      void this.loadProjects();
-      void this.loadBoard();
+      // Добавочная привязка запросов к подтверждённому пользователю:
+      // cookie сменилась в соседней вкладке — сервер ответит 401, а не данными B.
+      this.pendingSessionRecheck = false;
+      await this.applyConfirmedSession(userId, epoch);
     } catch (error) {
       if (epoch !== this.sessionEpoch) return;
       if (isApiError(error) && error.kind === 'unauthorized') {
         this.resetPrivateState('anonymous', null);
         return;
       }
+      const offline = !this.isOnline() || (isApiError(error) && error.kind === 'network');
+      this.resetPrivateState(
+        'error',
+        offline
+          ? 'Нет сети. Данные загрузятся после восстановления соединения.'
+          : errorMessage(error),
+      );
+      if (offline) this.setState({ connection: 'offline' });
+    }
+  }
+
+  /** Подтверждённый пользователь: общие настройки, фильтр и первые чтения. */
+  private async applyConfirmedSession(userId: string, epoch: number): Promise<void> {
+    this.client.setExpectedUser(userId);
+    const settings = loadUiSettings(this.storage, userId);
+    const restoredFilterPending = settings.projectFilter.kind === 'project';
+    this.setState({
+      session: 'ready',
+      sessionMessage: null,
+      userId,
+      settings,
+      filter: settings.projectFilter,
+      restoredFilterPending,
+      searchInput: '',
+      query: '',
+      connection: 'online',
+      sessionCheck: 'idle',
+    });
+    if (restoredFilterPending) {
+      // Сохранённый UUID сначала сверяется со списком своих проектов, иначе
+      // доска могла бы запросить чужой или удалённый проект.
+      await this.verifyRestoredFilter(epoch);
+      return;
+    }
+    void this.loadProjects();
+    void this.loadBoard();
+  }
+
+  /**
+   * Перечитать сессию после смены cookie в соседней вкладке или 401.
+   * Приватный снимок скрывается сразу, поколение сессии увеличивается, поэтому
+   * поздние 200/401 прежнего пользователя не применяются. `GET /me` определяет
+   * текущий контекст: вход (в том числе другой пользователь) или выход.
+   */
+  private async reopenSession(): Promise<void> {
+    if (this.state.session === 'loading' && this.sessionRetry) return;
+    const epoch = ++this.sessionEpoch;
+    this.cancelPendingSearch();
+    this.resetPrivateState('loading', null);
+    this.started = false;
+    this.pendingSessionRecheck = false;
+    try {
+      const me = await this.client.getMe();
+      if (epoch !== this.sessionEpoch) return;
+      const userId = me?.user?.id ?? '';
+      if (!userId) {
+        this.resetPrivateState('error', 'Сервер не вернул пользователя');
+        return;
+      }
+      await this.applyConfirmedSession(userId, epoch);
+    } catch (error) {
+      if (epoch !== this.sessionEpoch) return;
+      if (isApiError(error) && error.kind === 'unauthorized') {
+        // Cookie ещё не подтверждает пользователя. Одна повторная проверка
+        // по следующему возврату в приложение завершит смену контекста.
+        this.pendingSessionRecheck = true;
+        this.resetPrivateState('expired', 'Сессия истекла. Войдите снова.');
+        return;
+      }
+      this.pendingSessionRecheck = true;
       this.resetPrivateState('error', errorMessage(error));
     }
   }
 
   async retrySession(): Promise<void> {
-    this.started = false;
-    this.state = initialState();
-    await this.start();
+    if (this.sessionRetry) return this.sessionRetry;
+    const run = (async () => {
+      this.started = false;
+      this.state = initialState();
+      await this.start();
+    })();
+    this.sessionRetry = run;
+    try {
+      await run;
+    } finally {
+      if (this.sessionRetry === run) this.sessionRetry = null;
+    }
   }
 
   async logout(): Promise<void> {
@@ -543,10 +672,13 @@ class BoardControllerImpl implements BoardController {
       if (epoch !== this.sessionEpoch) return;
       if (!this.state.logoutPending) return;
       this.setState({ logoutPending: false, logoutError: null });
+      // Соседние вкладки с общей cookie тоже скрывают приватный снимок.
+      this.notifySessionChange?.();
     } catch (error) {
       if (epoch !== this.sessionEpoch) return;
       if (isApiError(error) && error.kind === 'unauthorized') {
         this.setState({ logoutPending: false, logoutError: null });
+        this.notifySessionChange?.();
         return;
       }
       this.setState({
@@ -560,8 +692,61 @@ class BoardControllerImpl implements BoardController {
   private expireSession(): void {
     this.sessionEpoch += 1;
     this.cancelPendingSearch();
+    this.pendingSessionRecheck = true;
     this.resetPrivateState('expired', 'Сессия истекла. Войдите снова.');
+    this.notifySessionChange?.();
   }
+
+  /**
+   * Смена сессии в соседней вкладке. Приватный снимок скрывается сразу,
+   * поколение сессии увеличивается, поэтому поздние 200/401 прежнего
+   * пользователя не применяются и не меняют состояние нового контекста.
+   */
+  invalidateSession = (): void => {
+    if (this.state.session === 'anonymous' || this.state.session === 'loading') return;
+    void this.reopenSession();
+  };
+
+  /**
+   * Подтверждение сессии до показа прежнего снимка (возврат из BFCache).
+   * Ответ другого пользователя или 401 скрывает снимок и начинает чтение
+   * в новом контексте; сетевой сбой оставляет последний подтверждённый
+   * контекст как офлайн-снимок.
+   */
+  revalidateSession = async (): Promise<void> => {
+    if (this.state.session !== 'ready') return;
+    const epoch = this.sessionEpoch;
+    const expected = this.state.userId;
+    this.setState({ sessionCheck: 'pending' });
+    try {
+      const me = await this.client.getMe();
+      if (epoch !== this.sessionEpoch) return;
+      const userId = me?.user?.id ?? '';
+      if (!userId || (expected !== null && userId !== expected)) {
+        this.notifySessionChange?.();
+        await this.reopenSession();
+        return;
+      }
+      this.setState({ sessionCheck: 'idle', connection: 'online' });
+    } catch (error) {
+      if (epoch !== this.sessionEpoch) return;
+      if (isApiError(error) && (error.kind === 'unauthorized' || error.kind === 'forbidden')) {
+        // Cookie больше не подтверждает пользователя: снимок A не показывается.
+        this.notifySessionChange?.();
+        await this.reopenSession();
+        return;
+      }
+      this.setState({ sessionCheck: 'idle', connection: 'offline' });
+    }
+  };
+
+  /** Известная потеря связи: только статус, без сетевого чтения. */
+  markOffline = (): void => {
+    this.setState({ connection: 'offline' });
+  };
+
+  /** Идёт ли уже процесс обновления: событие во время него требует повтора. */
+  isRefreshing = (): boolean => this.refreshInFlight !== null;
 
   private resetPrivateState(session: SessionStatus, message: string | null): void {
     this.listSeq += 1;
@@ -570,6 +755,9 @@ class BoardControllerImpl implements BoardController {
     this.boardParams = null;
     this.historyParams = null;
     this.deferredRead = false;
+    // Прежний ожидаемый пользователь больше не подтверждён: новые запросы
+    // не привязываются к нему, а поздние ответы отбрасываются по epoch.
+    this.client.setExpectedUser(null);
     this.setState({
       session,
       sessionMessage: message,
@@ -594,6 +782,7 @@ class BoardControllerImpl implements BoardController {
       fetchedTasks: {},
       unknownWriteTaskId: null,
       offline: false,
+      sessionCheck: 'idle',
       logoutPending: false,
       logoutError: null,
     });
@@ -653,7 +842,9 @@ class BoardControllerImpl implements BoardController {
       return;
     }
     const message = errorMessage(error);
-    if (isApiError(error) && error.kind === 'network') this.setState({ offline: true });
+    if (isApiError(error) && error.kind === 'network') {
+      this.setState({ offline: true, connection: 'offline' });
+    }
     if (target === 'board') {
       this.setState((state) => ({ board: { ...state.board, status: 'error', error: message } }));
     } else if (target === 'history') {
@@ -709,6 +900,7 @@ class BoardControllerImpl implements BoardController {
   private applySnapshot(snapshot: TaskSnapshot): void {
     this.setState(() => ({
       offline: false,
+      connection: 'online',
       board: {
         status: 'ready',
         tasks: snapshot.tasks,
@@ -1045,6 +1237,8 @@ class BoardControllerImpl implements BoardController {
     const description = validateDescription(input.description);
     if (!description.ok) return { status: 'invalid', message: 'Description слишком длинный' };
     if (this.state.pending[NEW_TASK_KEY]) return { status: 'in_flight' };
+    const offline = this.blockedByOffline();
+    if (offline) return offline;
 
     const body: CreateTaskWireBody = { summary: summary.value };
     if (input.description !== undefined) body.description = description.value;
@@ -1108,6 +1302,8 @@ class BoardControllerImpl implements BoardController {
     if (patch.changed === false || !patch.body) return { status: 'unchanged' };
     if (this.state.pending[taskId]) return { status: 'in_flight' };
     if (this.state.session !== 'ready') return { status: 'unauthorized' };
+    const offline = this.blockedByOffline();
+    if (offline) return offline;
 
     const epoch = this.sessionEpoch;
     this.setPending(taskId, true);
@@ -1139,6 +1335,8 @@ class BoardControllerImpl implements BoardController {
     }
     if (this.state.pending[taskId]) return { status: 'in_flight' };
     if (this.state.session !== 'ready') return { status: 'unauthorized' };
+    const offline = this.blockedByOffline();
+    if (offline) return offline;
 
     const epoch = this.sessionEpoch;
     this.setPending(taskId, true);
@@ -1173,6 +1371,8 @@ class BoardControllerImpl implements BoardController {
     if (task.status === status) return { status: 'noop' };
     if (this.state.pending[taskId]) return { status: 'in_flight' };
     if (this.state.session !== 'ready') return { status: 'unauthorized' };
+    const offline = this.blockedByOffline();
+    if (offline) return offline;
 
     const epoch = this.sessionEpoch;
     this.setPending(taskId, true);
@@ -1401,7 +1601,7 @@ class BoardControllerImpl implements BoardController {
     try {
       const projects = await this.client.listProjects();
       if (!this.isCurrent(epoch, seq, this.projectSeq)) return false;
-      this.setState({ projects: sortProjects(projects), projectsStatus: 'ready', offline: false });
+      this.setState({ projects: sortProjects(projects), projectsStatus: 'ready', offline: false, connection: 'online' });
       // Успешное чтение подтвердило отсутствие выбранного проекта.
       this.handleMissingFilterProject();
       return true;
@@ -1485,6 +1685,8 @@ class BoardControllerImpl implements BoardController {
     const validated = validateProjectName(name);
     if (!validated.ok) return { status: 'invalid', message: 'Имя проекта: 1–80 символов' };
     if (this.state.pending['project:new']) return { status: 'in_flight' };
+    const offline = this.blockedByOffline();
+    if (offline) return offline;
 
     const epoch = this.sessionEpoch;
     this.setPending('project:new', true);
@@ -1544,6 +1746,8 @@ class BoardControllerImpl implements BoardController {
     const normalized = { name: validated.value, color: form.color };
     const dirty = projectDirtyFields(base, normalized);
     if (dirty.length === 0) return { status: 'unchanged' };
+    const offline = this.blockedByOffline();
+    if (offline) return offline;
 
     const body: { version: number; name?: string; color?: string } = { version: base.version };
     if (dirty.includes('name')) body.name = normalized.name;
@@ -1637,6 +1841,8 @@ class BoardControllerImpl implements BoardController {
     const project = this.state.projects.find((item) => item.id === id) ?? null;
     if (!project) return { status: 'not_found', message: 'Проект не найден' };
     if (this.state.pending[`project:${id}`]) return { status: 'in_flight' };
+    const offline = this.blockedByOffline();
+    if (offline) return offline;
 
     const epoch = this.sessionEpoch;
     this.setPending(`project:${id}`, true);
@@ -1734,15 +1940,56 @@ class BoardControllerImpl implements BoardController {
 
   // --------------------------------------------------------------- обновление
 
-  async refresh(): Promise<void> {
-    if (this.state.session !== 'ready') return;
+  /**
+   * Единый процесс обновления (PWA-05): события возврата, восстановление сети
+   * и ручная кнопка используют один запуск. Повторный вызов во время
+   * выполняющегося обновления присоединяется к нему, поэтому близкие события
+   * и клики не дублируют чтения. Скрытая вкладка событий не получает.
+   */
+  refresh = (): Promise<void> => {
+    if (this.refreshInFlight) return this.refreshInFlight;
+    const run = this.runRefresh();
+    this.refreshInFlight = run;
+    void run.then(
+      () => {
+        if (this.refreshInFlight === run) this.refreshInFlight = null;
+      },
+      () => {
+        if (this.refreshInFlight === run) this.refreshInFlight = null;
+      },
+    );
+    return run;
+  };
+
+  private async runRefresh(): Promise<void> {
+    const online = this.isOnline();
+    this.setState({ connection: online ? 'online' : 'offline' });
+
+    if (this.state.session === 'loading' || this.sessionRetry) return;
+    if (this.state.session === 'error') {
+      // Холодный старт офлайн или сбой проверки сессии: повтор только по
+      // событию возврата/сети, без автоматического цикла.
+      await this.retrySession();
+      return;
+    }
+    if (this.state.session !== 'ready') {
+      // Смена сессии в другой вкладке: следующий возврат сам перечитывает /me.
+      if (this.pendingSessionRecheck && online) await this.reopenSession();
+      return;
+    }
+
+    const epoch = this.sessionEpoch;
     if (this.state.restoredFilterPending) {
       // Неподтверждённый фильтр: сначала список своих проектов, потом доска.
-      await this.verifyRestoredFilter(this.sessionEpoch);
+      await this.verifyRestoredFilter(epoch);
       return;
     }
     await Promise.all([this.loadProjects(), this.loadBoard(true)]);
-    if (this.state.history.expanded) await this.reloadHistory();
+    if (epoch !== this.sessionEpoch) return;
+    if (this.state.history.expanded) {
+      await this.reloadHistory();
+      if (epoch !== this.sessionEpoch) return;
+    }
     this.setState({ unknownWriteTaskId: null });
   }
 }

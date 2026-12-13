@@ -31,6 +31,12 @@ export interface FetchInit {
 export type FetchLike = (input: string, init: FetchInit) => Promise<FetchResponse>;
 
 export interface ApiClient {
+  /**
+   * Ожидаемый пользователь для добавочной привязки запросов (TSK-010).
+   * Сервер сверяет заголовок с уже проверенной cookie-сессией; null — без
+   * заголовка. Полномочия остаются у cookie и серверного owner.
+   */
+  setExpectedUser(userId: string | null): void;
   getMe(): Promise<{ user: { id: string } }>;
   logout(): Promise<void>;
   listTasks(query: TaskListQueryInput): Promise<TaskSnapshot>;
@@ -51,6 +57,9 @@ export interface ApiClientOptions {
 
 const defaultFetch: FetchLike = (input, init) => fetch(input, init);
 
+/** Заголовок добавочной привязки запроса к ожидаемому пользователю (см. API.md). */
+export const EXPECTED_USER_HEADER = 'X-Taskboard-Expected-User';
+
 const UNSAFE_METHODS = new Set(['POST', 'PATCH', 'PUT', 'DELETE']);
 
 interface RequestOptions {
@@ -60,6 +69,7 @@ interface RequestOptions {
 
 export function createApiClient(options: ApiClientOptions = {}): ApiClient {
   const fetchImpl = options.fetchImpl ?? defaultFetch;
+  let expectedUser: string | null = null;
 
   async function request(
     method: string,
@@ -67,6 +77,7 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
     requestOptions: RequestOptions = {},
   ): Promise<unknown> {
     const headers: Record<string, string> = { Accept: 'application/json' };
+    if (expectedUser !== null) headers[EXPECTED_USER_HEADER] = expectedUser;
     if (UNSAFE_METHODS.has(method)) headers['Content-Type'] = 'application/json';
     if (requestOptions.headers) Object.assign(headers, requestOptions.headers);
 
@@ -98,6 +109,10 @@ export function createApiClient(options: ApiClientOptions = {}): ApiClient {
   }
 
   return {
+    setExpectedUser(userId: string | null) {
+      expectedUser = userId;
+    },
+
     async getMe() {
       return (await request('GET', '/api/v1/me')) as { user: { id: string } };
     },

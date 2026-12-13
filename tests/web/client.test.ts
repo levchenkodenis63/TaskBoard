@@ -38,6 +38,31 @@ describe('клиент API: сессия', () => {
     transport.take().respond(401, { error: { code: 'UNAUTHENTICATED', message: 'Требуется вход' } });
     await expect(promise).rejects.toMatchObject({ kind: 'unauthorized', status: 401 });
   });
+
+  it('добавляет ожидаемого пользователя в запросы и убирает его при сбросе', async () => {
+    const { transport, client } = setup();
+    const anonymous = client.getMe();
+    const meRequest = transport.take();
+    expect(meRequest.headers).not.toHaveProperty('X-Taskboard-Expected-User');
+    meRequest.respond(200, { user: { id: 'user-1' } });
+    await anonymous;
+
+    client.setExpectedUser('user-1');
+    const list = client.listProjects();
+    const request = transport.take();
+    expect(request.headers['X-Taskboard-Expected-User']).toBe('user-1');
+    // Cookie остаётся единственным источником полномочий: учётные данные same-origin.
+    expect(request.headers.Authorization).toBeUndefined();
+    request.respond(200, { projects: [] });
+    await list;
+
+    client.setExpectedUser(null);
+    const afterReset = client.listProjects();
+    const resetRequest = transport.take();
+    expect(resetRequest.headers).not.toHaveProperty('X-Taskboard-Expected-User');
+    resetRequest.respond(200, { projects: [] });
+    await afterReset;
+  });
 });
 
 describe('клиент API: параметры GET /tasks', () => {

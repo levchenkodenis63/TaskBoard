@@ -84,6 +84,27 @@ describe('worker routes', () => {
     }
   });
 
+  it('отсутствующие PWA-файлы дают 404 без HTML-оболочки', async () => {
+    for (const path of [
+      '/manifest.webmanifest',
+      '/sw.js',
+      '/icons/missing.png',
+      '/icons',
+    ]) {
+      const response = await app.request(path, {}, createEnv());
+      expect(response.status).toBe(404);
+      expect(await response.text()).not.toContain(INDEX_HTML);
+    }
+  });
+
+  it('корень и deep link задачи остаются SPA-маршрутами', async () => {
+    for (const path of ['/', '/tasks/0f8fad5b-d9cb-469f-a165-70867728950e']) {
+      const response = await app.request(path, {}, createEnv());
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe(INDEX_HTML);
+    }
+  });
+
   it('API/auth ответы помечены Cache-Control: no-store', async () => {
     for (const path of ['/api/v1/health', '/api/v1/tasks', '/auth/telegram/start']) {
       const response = await app.request(path, {}, createEnv());

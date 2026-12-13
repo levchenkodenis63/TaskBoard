@@ -7,6 +7,7 @@ import { isSearchActive } from './board/model';
 import { useBoardState } from './board/useBoard';
 import { BoardView } from './components/BoardView';
 import { CompactView } from './components/CompactView';
+import { ConnectionStatus } from './components/BoardShared';
 import { Modal } from './components/Modal';
 import { ProjectsPanel, ProjectSelect } from './components/ProjectsPanel';
 import { QuickCreate } from './components/QuickCreate';
@@ -15,6 +16,8 @@ import { ProjectDialog } from './components/ProjectDialog';
 import { ViewSettings } from './components/ViewSettings';
 import { BUTTON_BASE, FOCUS_RING } from './components/primitives';
 import { createNoticeTimers, shouldAutoDismissNotice } from './components/useNoticeTimeout';
+import { startSync } from './pwa/sync';
+import { createSessionChannel } from './pwa/session-channel';
 
 function browserStorage(): StorageLike | null {
   try {
@@ -69,6 +72,8 @@ export function deepLinkLoginPath(taskId: string): string {
 
 /** Метка однократного авто-перехода, чтобы прямой вход не зацикливался. */
 const DEEP_LINK_REDIRECT_KEY = 'taskboard:deep-link-redirect';
+/** Флаг без данных задачи: в sessionStorage не остаётся идентификатор ссылки. */
+const DEEP_LINK_REDIRECTED = '1';
 
 export type DeepLinkStatus = 'none' | 'idle' | 'loading' | 'ready' | 'unavailable';
 
@@ -115,18 +120,22 @@ export function deepLinkEditorTask(state: DeepLinkState): Task | null {
   return state.status === 'ready' ? state.task : null;
 }
 
-function readRedirectFlag(taskId: string | null): boolean {
-  if (!taskId || typeof window === 'undefined') return true;
+/**
+ * Метка однократного авто-перехода хранится без идентификатора задачи:
+ * в sessionStorage не остаётся личных данных из ссылки (PWA-07).
+ */
+function hasRedirectAttempt(): boolean {
+  if (typeof window === 'undefined') return true;
   try {
-    return window.sessionStorage.getItem(DEEP_LINK_REDIRECT_KEY) === taskId;
+    return window.sessionStorage.getItem(DEEP_LINK_REDIRECT_KEY) === DEEP_LINK_REDIRECTED;
   } catch {
     return true;
   }
 }
 
-function writeRedirectFlag(taskId: string): void {
+function markRedirectAttempt(): void {
   try {
-    window.sessionStorage.setItem(DEEP_LINK_REDIRECT_KEY, taskId);
+    window.sessionStorage.setItem(DEEP_LINK_REDIRECT_KEY, DEEP_LINK_REDIRECTED);
   } catch {
     // Приватный режим без storage: авто-переход выполняется один раз за загрузку.
   }
@@ -134,9 +143,22 @@ function writeRedirectFlag(taskId: string): void {
 
 /** Единственная точка входа SPA: сессия, доска, проекты и редакторы. */
 export function App() {
-  const controller = useMemo(
-    () => createBoardController({ client: createApiClient(), storage: browserStorage() }),
+  const sessionChannel = useMemo(
+    () =>
+      createSessionChannel({
+        storage: browserStorage(),
+        storageTarget: typeof window === 'undefined' ? null : window,
+      }),
     [],
+  );
+  const controller = useMemo(
+    () =>
+      createBoardController({
+        client: createApiClient(),
+        storage: browserStorage(),
+        notifySessionChange: () => sessionChannel.publish('logout'),
+      }),
+    [sessionChannel],
   );
   const state = useBoardState(controller);
   const width = useViewportWidth();
@@ -168,17 +190,37 @@ export function App() {
     else root.dataset.theme = state.settings.theme;
   }, [state.settings.theme]);
 
+  // Синхронизация по событиям возврата (TSK-010): visibilitychange, focus,
+  // pageshow из BFCache и online объединяются в один процесс обновления.
+  // Скрытая вкладка фоновых чтений не инициирует; потеря связи видна сразу.
+  useEffect(
+    () =>
+      startSync({
+        // Возвращается фактическое обещание: координатор ждёт сетевые чтения.
+        refresh: () => controller.refresh(),
+        isBusy: () => controller.isRefreshing(),
+        isVisible: () => document.visibilityState === 'visible',
+        windowTarget: window,
+        documentTarget: document,
+        onOffline: () => controller.markOffline(),
+      }),
+    [controller],
+  );
+
+  // Смена сессии в соседней вкладке: приватный снимок скрывается сразу,
+  // текущая сессия перечитывается без данных прежнего пользователя.
+  useEffect(() => sessionChannel.subscribe(() => controller.invalidateSession()), [
+    sessionChannel,
+    controller,
+  ]);
+
+  // Возврат из BFCache: сессия подтверждается до показа прежнего снимка.
   useEffect(() => {
-    const refresh = () => {
-      if (document.visibilityState === 'visible') void controller.refresh();
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) void controller.revalidateSession();
     };
-    const onOnline = () => void controller.refresh();
-    window.addEventListener('online', onOnline);
-    window.addEventListener('focus', refresh);
-    return () => {
-      window.removeEventListener('online', onOnline);
-      window.removeEventListener('focus', refresh);
-    };
+    window.addEventListener('pageshow', onPageShow);
+    return () => window.removeEventListener('pageshow', onPageShow);
   }, [controller]);
 
   // Прямой переход по ссылке без сессии: один переход в существующий OIDC
@@ -188,9 +230,9 @@ export function App() {
     if (state.session !== 'anonymous' && state.session !== 'expired') return;
     // После выхода авто-переход не повторяется: ссылка остаётся в кнопке входа.
     if (wasReady.current) return;
-    if (readRedirectFlag(deepLinkTaskId)) return;
+    if (hasRedirectAttempt()) return;
     redirectAttempted.current = true;
-    writeRedirectFlag(deepLinkTaskId);
+    markRedirectAttempt();
     window.location.assign(deepLinkLoginPath(deepLinkTaskId));
   }, [deepLinkTaskId, state.session]);
 
@@ -301,6 +343,17 @@ export function App() {
     );
   }
 
+  // Возврат из BFCache: до подтверждения сессии прежний снимок не показывается.
+  if (state.sessionCheck === 'pending') {
+    return (
+      <SessionFrame>
+        <p role="status" className="text-sm text-[var(--tb-muted)]">
+          Проверяем сессию…
+        </p>
+      </SessionFrame>
+    );
+  }
+
   return (
     <BoardScreen
       key={state.userId ?? 'anonymous'}
@@ -400,6 +453,11 @@ function BoardScreen({
           Выйти
         </button>
       </header>
+
+      <ConnectionStatus
+        connection={state.connection}
+        readFailed={state.offline || state.board.status === 'error'}
+      />
 
       <div className="flex min-h-0 flex-1 flex-col md:flex-row">
         <aside className="hidden w-[224px] shrink-0 border-r border-[var(--tb-line)] bg-[var(--tb-surface)] p-3 md:block">
